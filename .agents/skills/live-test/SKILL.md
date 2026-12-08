@@ -44,4 +44,4 @@ bash .agents/skills/live-test/scripts/run_live_test.sh
    - A polling fallback leaves the push check unverified.
 5. **Live MQTT round-trip** (required; `LIVE_TEST_SKIP_MQTT=1` skips explicitly):
    - Needs `mosquitto_pub`/`mosquitto_sub` and a broker (`$MQTT_HOST`, arg 4) that accepts connections; otherwise the run **fails**. `LIVE_TEST_SKIP_MQTT=1` skips it explicitly, and the summary then says so — such a run does not satisfy the `$live-test` merge gate.
-   - Runs the bot with `--mqtt-host --ha-discovery` and checks `tibber/pulse/readings` receives data, `tibber/pulse/status` turns `online`, diagnostics arrive with usable fields, and discovery configs carry `availability_topic`.
+   - Uses per-run state and discovery prefixes under `tibber-livetest/<run-id>/`. Checks meter readings, usable diagnostics, online and offline status, and the availability topic in the discovery configs.
