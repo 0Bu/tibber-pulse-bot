@@ -48,7 +48,7 @@ This document defines architecture, protocols, coding invariants, verification p
 ### Bridge Protocol Facts & Invariants
 
 - **Bridge Credentials**: Authentication is always HTTP Basic Auth `admin:<password>` (9-character QR code sticker password).
-- **Push Endpoint (Live, Default)**: `ws://<bridge>/ws` with HTTP Basic auth header. Streams framed telegrams `<header>BODY`. Non-SML topics or bodies under 16 bytes are ignored. Reconnect-delay defaults to 100 ms (avoids dropped telegrams during routine bridge idle socket drops). EOF / abnormal-close errors are returned as `pulse.ErrPeerClosed` and logged silently unless `-v` is set. Stops deterministically on permanent HTTP 401 (invalid password). On HTTP 404 (legacy bridge firmware) or when `/ws` delivers no frame while HTTP polling works, it falls back to poll mode automatically.
+- **Push Endpoint (Live, Default)**: `ws://<bridge>/ws` with HTTP Basic auth header. Streams framed telegrams `<header>BODY`. Non-SML topics or bodies under 16 bytes are ignored. Reconnect-delay defaults to 100 ms (avoids dropped telegrams during routine bridge idle socket drops). EOF / abnormal-close errors are returned as `pulse.ErrPeerClosed` and logged silently unless `-v` is set. Stops deterministically on permanent HTTP 401 (invalid password). On HTTP 404 (legacy bridge firmware) or when push fails to deliver a usable meter telegram and HTTP returns one, it falls back to poll mode automatically.
 - **Push Frame Format**: `<key:value key:"value" ...>BODY` — ASCII header (key/value pairs, values optionally quoted) followed by raw payload after the first `>` byte. For SML topics, the body is the same SML 1.04 binary the poll endpoint returns.
 - **Poll Endpoint (Fallback)**: `http://<bridge>/node_data.json?node_id=N` or `http://<bridge>/data.json?node_id=N` at `--interval` (default 10 s) with HTTP Basic auth. Returns binary SML 1.04, **not** JSON despite the suffix. Modern firmware uses `/node_data.json`, older firmware uses `/data.json`; the client automatically detects and caches the working endpoint.
 - **Diagnostics Endpoints**: Modern firmware uses `/node_metrics.json` with top-level `node`/`ir`/`hub` sections; legacy firmware uses `/metrics.json` with `node_status`/`hub_attachments`. The client seamlessly parses both schemas.
@@ -60,7 +60,7 @@ This document defines architecture, protocols, coding invariants, verification p
 ### SML / OBIS Facts
 
 - **SML Framing**: Multiples of 4 bytes, starting with `1b 1b 1b 1b 01 01 01 01` and ending with `1b 1b 1b 1b 1a [pad] [crc16]`.
-- **Parser**: [`github.com/andig/gosml`](https://github.com/andig/gosml). Pure Go. Feed transport frames via `TransportRead(bufio.Reader)` then `FileParse(buf[8:len-8])` to skip start-escape and end+CRC.
+- **Parser**: [`github.com/andig/gosml`](https://github.com/andig/gosml). Pure Go. The bounded SML reader preserves each transport telegram, checks message CRCs and decodes integers using their wire width.
 - **DIN 43863-5 FNN Server-ID**: Exactly 10 bytes starting with `0x0A 0x01`, followed by 3 uppercase ASCII characters for the manufacturer (e.g. `LGZ`, `EMH`, `ESY`, `ITZ`, `ISK`), generation byte, and 4-byte big-endian serial number. Decoded into derived readings `manufacturer` and `meter_serial` (`<MFG>-<dec serial>`, e.g. `LGZ-81199038`). OBIS `1-0:96.1.0*255` is `server_id`; OBIS `1-0:0.0.9*255` is `device_id`.
 - **Manufacturer Preservation**: An ASCII manufacturer name (`LGZ`) must never be overwritten by a raw hex string representation (`4c475a`).
 - **Meter PIN ≠ Data Scope**: The PIN entered at the meter LCD typically only enables the momentary power output on the optical interface. Per-phase power, voltage, current, and frequency live in the **extended InfoDF / EDL40 profile**, which is configured separately by the *Messstellenbetreiber* (MSB) and almost always off by default in Germany.
@@ -68,7 +68,7 @@ This document defines architecture, protocols, coding invariants, verification p
 
 ### Acquisition Modes
 
-- **`push` (default)**: Lower latency, no polling load on the bridge. Reconnect delay default 100 ms. Falls back to poll on HTTP 404 or missing WS frames while HTTP polling works; HTTP 401 stops acquisition.
+- **`push` (default)**: Lower latency, no polling load on the bridge. Reconnect delay default 100 ms. Falls back to poll on HTTP 404 or missing usable WS telegrams while HTTP polling yields a meter reading; HTTP 401 stops acquisition.
 - **`poll`**: Polling interval default 10 s.
 
 ### Stdout & Logging Conventions
@@ -139,9 +139,9 @@ This document defines architecture, protocols, coding invariants, verification p
 - Newly appearing sensors (e.g. upon EDL40 activation) auto-announce on the fly without restart.
 - Discovery messages are published with **`retain: true`** (HA convention to rebuild registry after restart). The `readings` and `diagnostics` state messages are **not** retained.
 - Every config carries `availability_topic: <topic-prefix>/status` and, unless `--expire-after < 0`, an `expire_after` (readings and diagnostics get separate values from `calculateExpiration`; chart value `homeAssistant.expireAfter`).
-- `unique_id` and `object_id` derive from `tibber_pulse_<serial>_<sensor>` (lowercased, non-alphanumerics → underscore) — stable across restarts and upgrades.
+- `unique_id` and the object part of `default_entity_id` derive from `tibber_pulse_<serial>_<sensor>` (lowercased, non-alphanumerics → underscore) — stable across restarts and upgrades.
 - **OBIS ↔ Discovery Parity**: `discovery.Sensors` MUST stay in sync with `obisNames` in `internal/sml/parse.go`. String-valued readings (`server_id`, `device_id`, `manufacturer`, `meter_serial`) carry metadata and are excluded from numeric sensors. Guarded by `TestObisNamesHaveDiscoverySpecs`.
-- **Atomic Discovery Reservation**: Key discovery names are reserved under lock before publishing to prevent duplicate discovery messages during concurrent execution.
+- **Discovery publication**: Meter transitions and discovery publications are serialized. Record an announcement or remove a retired config only after the broker acknowledges the publication.
 
 ---
 

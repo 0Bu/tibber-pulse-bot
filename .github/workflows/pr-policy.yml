@@ -69,15 +69,23 @@ jobs:
           [ "$(jq 'length' "$d/commits.json")" -eq "$(jq -r '.commits' "$d/pr.json")" ] \
             || { echo "::error::partial commit list"; exit 1; }
           { jq -r '.title, (.body // "")' "$d/pr.json"; jq -r '.[].commit.message' "$d/commits.json"; } > "$d/text.txt"
+          # Diff Git objects directly. The REST commit API can omit patches and
+          # paginate the files of a single commit. Never check out the PR tree.
+          objects="$d/objects.git"
+          git init -q --bare "$objects"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git --git-dir="$objects" -c "http.extraHeader=Authorization: Basic $auth" \
+            fetch --no-tags --quiet "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/pull/$PR/head"
+          test "$(git --git-dir="$objects" rev-parse FETCH_HEAD)" = "$head"
+          jq -er '.[].sha' "$d/commits.json" > "$d/shas"
           : > "$d/diff.txt"
-          for sha in $(jq -r '.[].sha' "$d/commits.json"); do
-            # A failed fetch must fail the job: skipping a commit would let the
-            # secret scan pass on an incomplete diff.
-            patch=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq '.files[].patch // empty')
-            # API patches have no "+++" file header, so every "+" line is added
-            # content (including lines that themselves start with "+").
-            { grep -a '^+' <<<"$patch" || true; } | cut -c2- >> "$d/diff.txt"
-          done
+          while read -r sha; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            git --git-dir="$objects" merge-base --is-ancestor "$sha" "$head"
+            git --git-dir="$objects" diff-tree --root -r -m --no-renames --no-ext-diff \
+              --no-textconv --text --no-color --no-commit-id -p "$sha" \
+              | awk '/^diff --git /{h=1; next} /^@@/{h=0; next} !h && /^\+/{print substr($0,2)}' >> "$d/diff.txt"
+          done < "$d/shas"
 
       # Same repo, renovate/* branch, every commit authored AND committed by the
       # Renovate identity, only Renovate-managed files (check-pr-gates.sh). Such

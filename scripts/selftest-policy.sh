@@ -384,6 +384,8 @@ cat > "$api_dir/curl" <<'EOF'
 url="${@: -1}"
 printf '%s\n' "$url" >> "$POLICY_FIXTURE/api-urls"
 case "$url" in
+  */files\?*page=2) cat "$POLICY_FIXTURE/api-files-second" ;;
+  */commits\?*page=2) cat "$POLICY_FIXTURE/api-commits-second" ;;
   */files\?*) cat "$POLICY_FIXTURE/api-files" ;;
   */commits\?*) cat "$POLICY_FIXTURE/api-commits" ;;
   *) cat "$POLICY_FIXTURE/api-pr" ;;
@@ -412,8 +414,34 @@ all_gates > "$t/api-body"
 jq -n --rawfile body "$t/api-body" --arg head "$H" '{head:{sha:$head},body:$body,changed_files:1,commits:2}' > "$t/api-pr"
 expect 2 "partial commit page cannot grant a merge" api_merge
 
+jq '.changed_files = 101 | .commits = 101' "$t/api-pr" > "$t/api-large-pr"
+mv "$t/api-large-pr" "$t/api-pr"
+for endpoint in files commits; do
+  cp "$t/api-$endpoint" "$t/api-$endpoint-second"
+  jq '.[0] as $entry | [range(100) | $entry]' "$t/api-$endpoint-second" > "$t/api-$endpoint"
+done
+expect 0 "local merge checks all pages of files and commits" api_merge
+expect 0 "second page of files was read" grep -q 'files?per_page=100&page=2$' "$t/api-urls"
+expect 0 "second page of commits was read" grep -q 'commits?per_page=100&page=2$' "$t/api-urls"
+printf '[]' > "$t/api-files-second"
+expect 2 "missing second page of files blocks a merge" api_merge
+
 # --- check-drift.sh ----------------------------------------------------------
 expect 0 "repository tree has no drift" scripts/check-drift.sh
+
+# A matching pin in the remaining files or a comment must not mask a changed image.
+drift_repo="$t/drift"
+mkdir -p "$drift_repo"
+cp -R chart cmd internal scripts .agents .github AGENTS.md README.md docker-compose.yml .env.example "$drift_repo/"
+expect 0 "pin fixture starts clean" "$drift_repo/scripts/check-drift.sh"
+sed -i.bak 's/^  repository: .*/  repository: example.org\/different-image/' "$drift_repo/chart/values.yaml"
+expect 1 "chart repository must match the pinned image" "$drift_repo/scripts/check-drift.sh"
+mv "$drift_repo/chart/values.yaml.bak" "$drift_repo/chart/values.yaml"
+sed -i.bak 's/^    image: \(.*\)$/    image: example.org\/different-image # \1/' "$drift_repo/docker-compose.yml"
+expect 1 "a Compose comment cannot substitute for its image pin" "$drift_repo/scripts/check-drift.sh"
+mv "$drift_repo/docker-compose.yml.bak" "$drift_repo/docker-compose.yml"
+sed -i.bak 's/@sha256:/@missing-digest:/' "$drift_repo/README.md"
+expect 1 "a missing README pin is detected" "$drift_repo/scripts/check-drift.sh"
 
 echo "selftest-policy: $pass passed, $failn failed"
 [ "$failn" -eq 0 ]

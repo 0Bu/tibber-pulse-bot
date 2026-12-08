@@ -74,12 +74,27 @@ check_pr_via_api() {
     curl -fsSL --max-time 20 "${auth[@]}" \
       "https://api.github.com/repos/$repository/$1"
   }
+  pages() {
+    local endpoint="$1" expected_count="$2" page count received=0
+    local output="$tmp/$endpoint.json"
+    [[ "$expected_count" =~ ^[0-9]+$ ]] || block "invalid PR $endpoint count"
+    : > "$tmp/$endpoint.pages"
+    for ((page=1; received<expected_count; page++)); do
+      api "pulls/$pr/$endpoint?per_page=100&page=$page" > "$tmp/page.json" || block "cannot fetch PR $endpoint page $page"
+      count=$(jq -er 'if type == "array" then length else error("invalid page") end' "$tmp/page.json") || block "invalid PR $endpoint page"
+      ((count > 0 && received + count <= expected_count)) || block "incomplete PR $endpoint list"
+      cat "$tmp/page.json" >> "$tmp/$endpoint.pages" || block "cannot store PR $endpoint"
+      received=$((received + count))
+      ((received == expected_count || count == 100)) || block "incomplete PR $endpoint page"
+    done
+    jq -s 'add // []' "$tmp/$endpoint.pages" > "$output" || block "cannot read PR $endpoint"
+  }
   api "pulls/$pr" > "$tmp/pr.json" || block "cannot fetch PR #$pr"
-  api "pulls/$pr/files?per_page=100" > "$tmp/files.json" || block "cannot fetch changed files"
+  pages files "$(jq -er .changed_files "$tmp/pr.json")"
   jq -er '.[].filename' "$tmp/files.json" > "$tmp/files" || block "cannot read changed files"
   # Renames count under both paths for gate selection.
   jq -r '.[] | .filename, (.previous_filename // empty)' "$tmp/files.json" > "$tmp/gate-files" || block "cannot read changed files"
-  api "pulls/$pr/commits?per_page=100" > "$tmp/commits.json" || block "cannot fetch PR commits"
+  pages commits "$(jq -er .commits "$tmp/pr.json")"
   [ "$(wc -l < "$tmp/files" | tr -d '[:space:]')" = "$(jq -r '.changed_files' "$tmp/pr.json")" ] || block "incomplete PR file list; use the paginated CI gate"
   [ "$(jq 'length' "$tmp/commits.json")" = "$(jq '.commits' "$tmp/pr.json")" ] || block "incomplete PR commit list; use the paginated CI gate"
   head=$(jq -er '.head.sha' "$tmp/pr.json") || block "cannot resolve PR head"

@@ -10,14 +10,14 @@ import (
 type Node struct {
 	NodeID     *int   `json:"node_id"`
 	EUI        string `json:"eui"`
-	Available  bool   `json:"available"`
-	LastDataMS int64  `json:"last_data_ms"`
+	Available  *bool  `json:"available"`
+	LastDataMS *int64 `json:"last_data_ms"`
 }
 
 // Status decodes only the router-link RSSI used by diagnostics.
 type Status struct {
 	WiFi struct {
-		RSSI int `json:"rssi"`
+		RSSI *int `json:"rssi"`
 	} `json:"wifi_status"`
 }
 

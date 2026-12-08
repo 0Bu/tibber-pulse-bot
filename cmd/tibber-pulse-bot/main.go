@@ -41,7 +41,7 @@ func main() {
 	haDiscovery := flag.Bool("ha-discovery", false, "Publish Home Assistant MQTT-Discovery configs (retain=true)")
 	haDiscoveryPrefix := flag.String("ha-discovery-prefix", "homeassistant", "Topic prefix HA listens on for discovery")
 	interval := flag.Duration("interval", defaultPollInterval, "Poll interval (poll mode, and push mode after falling back to poll; 10s if not positive there)")
-	idleTimeout := flag.Duration("ws-idle-timeout", 60*time.Second, "Reconnect WS if no message arrives within this window (push mode)")
+	idleTimeout := flag.Duration("ws-idle-timeout", 60*time.Second, "Reconnect or try polling after this long without a usable SML telegram (push mode, 0 disables)")
 	reconnectDelay := flag.Duration("reconnect-delay", 100*time.Millisecond, "Delay before reconnecting after WS disconnect (100ms prevents missed telegrams during bridge idle socket drops)")
 	verbose := flag.Bool("v", false, "Verbose: log every WS reconnect (default: only real errors)")
 	quiet := flag.Bool("quiet", false, "When --mqtt-host is set, suppress the per-update stdout line")
@@ -125,16 +125,17 @@ func main() {
 
 	var runErr error
 	if *mode == "poll" {
-		runErr = runPoll(ctx, client, sink, *interval)
+		runErr = runPoll(ctx, client, sink, *interval, nil)
 	} else {
-		runErr = runPush(ctx, client, sink, *idleTimeout, *reconnectDelay, *verbose)
+		var firstPoll [][]sml.Reading
+		firstPoll, runErr = runPush(ctx, client, sink, *idleTimeout, *reconnectDelay, *verbose)
 		if errors.Is(runErr, errFallbackToPoll) && ctx.Err() == nil {
 			pollInterval, readingsExp, diagExp := fallbackSettings(*expireAfter, *interval, *metricsInterval)
 			log.Printf("switching to poll mode (interval=%s)", pollInterval)
 			if mqttSink != nil {
 				mqttSink.SetExpireAfter(readingsExp, diagExp)
 			}
-			runErr = runPoll(ctx, client, sink, pollInterval)
+			runErr = runPoll(ctx, client, sink, pollInterval, firstPoll)
 		}
 	}
 
@@ -146,51 +147,67 @@ func main() {
 	}
 }
 
-func runPoll(ctx context.Context, c *pulse.Client, sink output.Sink, interval time.Duration) error {
-	if err := pollOnce(ctx, c, sink); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		if pulse.IsPermanent(err) {
-			log.Printf("poll fatal: %v", err)
-			return err
-		}
-		log.Printf("first poll: %v", err)
+func runPoll(ctx context.Context, c *pulse.Client, sink output.Sink, interval time.Duration, first [][]sml.Reading) error {
+	var err error
+	if first != nil {
+		// A successful fallback probe already fetched the first batch.
+		err = publishTelegrams(ctx, sink, first)
+	} else {
+		err = pollOnce(ctx, c, sink)
 	}
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err != nil {
+			log.Printf("poll: %v", err)
+			if pulse.IsPermanent(err) {
+				return err
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-t.C:
-			if err := pollOnce(ctx, c, sink); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				if pulse.IsPermanent(err) {
-					log.Printf("poll fatal: %v", err)
-					return err
-				}
-				log.Printf("poll: %v", err)
-			}
+		case <-ticker.C:
+			err = pollOnce(ctx, c, sink)
 		}
 	}
+	return nil
+}
+
+func fetchTelegrams(ctx context.Context, c *pulse.Client) ([][]sml.Reading, error) {
+	body, err := c.FetchData(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("fetch: %w", err)
+	}
+	frames, err := sml.ParseTelegrams(body)
+	if len(frames) == 0 {
+		if err != nil {
+			return nil, fmt.Errorf("sml parse (got %d bytes): %w", len(body), err)
+		}
+		return nil, fmt.Errorf("no readings in %d byte SML payload", len(body))
+	}
+	return frames, nil
+}
+
+func publishTelegrams(ctx context.Context, sink output.Sink, frames [][]sml.Reading) error {
+	var firstErr error
+	for _, readings := range frames {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := sink.Publish(ctx, readings); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func pollOnce(ctx context.Context, c *pulse.Client, sink output.Sink) error {
-	body, err := c.FetchData(ctx)
+	frames, err := fetchTelegrams(ctx, c)
 	if err != nil {
-		return fmt.Errorf("fetch: %w", err)
+		return err
 	}
-	readings, err := sml.ParseFrames(body)
-	if err != nil && len(readings) == 0 {
-		return fmt.Errorf("sml parse (got %d bytes): %w", len(body), err)
-	}
-	if len(readings) == 0 {
-		return fmt.Errorf("no readings in %d byte SML payload", len(body))
-	}
-	return sink.Publish(ctx, readings)
+	return publishTelegrams(ctx, sink, frames)
 }
 
 // runMetrics polls the three endpoints that back the reduced diagnostics set.
@@ -219,7 +236,7 @@ func runMetrics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTTSink,
 			u.Status = &s
 		}
 		if mqttSink != nil {
-			if err := mqttSink.PublishBridgeUpdate(u); err != nil {
+			if err := mqttSink.PublishBridgeUpdate(ctx, u); err != nil {
 				log.Printf("diagnostics publish: %v", err)
 			}
 			return
@@ -239,111 +256,142 @@ func runMetrics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTTSink,
 	}
 }
 
+func diagnosticValue[T int | float64](value *T, format string) string {
+	if value == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf(format, *value)
+}
+
 func logBridgeStdout(u output.BridgeUpdate) {
 	m := u.Metrics
 	wifiRSSI := "n/a"
 	if u.Status != nil {
-		wifiRSSI = fmt.Sprintf("%ddBm", u.Status.WiFi.RSSI)
+		wifiRSSI = diagnosticValue(u.Status.WiFi.RSSI, "%ddBm")
 	}
-	avail := "?"
-	lastData := int64(-1)
-	if u.Node != nil {
-		if u.Node.Available {
-			avail = "yes"
-		} else {
+	avail, lastData := "n/a", "n/a"
+	if n := u.Node; n != nil {
+		if n.Available != nil {
 			avail = "no"
+			if *n.Available {
+				avail = "yes"
+			}
 		}
-		lastData = u.Node.LastDataMS / 1000
+		if n.LastDataMS != nil {
+			lastData = fmt.Sprintf("%ds", *n.LastDataMS/1000)
+		}
 	}
-	log.Printf("bridge: V=%.3fV T=%.1f°C meterRSSI=%.0fdBm wifiRSSI=%s corrupt=%d available=%s lastData=%ds",
-		m.BatteryVoltage, m.Temperature, m.AvgRSSI, wifiRSSI,
-		m.MeterCorruptCountRecv, avail, lastData)
+	log.Printf("bridge: V=%s T=%s meterRSSI=%s wifiRSSI=%s corrupt=%s available=%s lastData=%s",
+		diagnosticValue(m.BatteryVoltage, "%.3fV"), diagnosticValue(m.Temperature, "%.1f°C"),
+		diagnosticValue(m.AvgRSSI, "%.0fdBm"), wifiRSSI, diagnosticValue(m.MeterCorruptCountRecv, "%d"), avail, lastData)
 }
 
 const defaultPollInterval = 10 * time.Second
 
 var errFallbackToPoll = errors.New("ws does not deliver SML frames; falling back to poll")
 
-func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, reconnectDelay time.Duration, verbose bool) error {
+// A successful HTTP probe returns the first poll batch so it is published once,
+// with the poll-mode expiration settings. A 404 can switch modes without a probe.
+func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, reconnectDelay time.Duration, verbose bool) ([][]sml.Reading, error) {
 	currentBackoff := reconnectDelay
-	totalFrames := 0
+	var probeAt time.Time
+	probeWindow := min(idle, 15*time.Second)
+	if idle > 0 {
+		probeAt = time.Now().Add(probeWindow)
+	}
 
 	for ctx.Err() == nil {
-		currentIdle := idle
-		if totalFrames == 0 && currentIdle > 15*time.Second {
-			currentIdle = 15 * time.Second
+		if !probeAt.IsZero() && !time.Now().Before(probeAt) {
+			frames, err := fetchTelegrams(ctx, c)
+			if err == nil {
+				log.Printf("ws: no usable SML telegram; HTTP polling returned %d telegram(s)", len(frames))
+				return frames, errFallbackToPoll
+			}
+			if pulse.IsPermanent(err) {
+				log.Printf("poll probe fatal: %v", err)
+				return nil, err
+			}
+			if verbose && ctx.Err() == nil {
+				log.Printf("poll probe: %v", err)
+			}
+			probeAt = time.Now().Add(probeWindow)
 		}
 
-		receivedFrames := 0
-		err := c.StreamFrames(ctx, currentIdle, func(f pulse.WSFrame) {
-			receivedFrames++
-			totalFrames++
+		// The deadline spans handshakes, reconnects and non-SML traffic. Only
+		// decoding a telegram restarts it. Per-message read timeouts cannot
+		// detect a bridge that keeps sending status frames without readings.
+		streamCtx, stopStream := context.WithCancel(ctx)
+		var watchdog *time.Timer
+		if !probeAt.IsZero() {
+			watchdog = time.AfterFunc(time.Until(probeAt), stopStream)
+		}
+		err := c.StreamFrames(streamCtx, 0, func(f pulse.WSFrame) {
 			topic := f.Header["topic"]
-			// Only SML telegrams carry parseable payload here. Other topics
-			// (e.g. metrics/status) we silently ignore for now.
 			if !strings.Contains(topic, "sml") || len(f.Body) < 16 {
 				return
 			}
-			readings, err := sml.ParseFrames(f.Body)
-			if err != nil && len(readings) == 0 {
-				log.Printf("ws sml parse (%d bytes, topic=%q): %v", len(f.Body), topic, err)
+			frames, err := sml.ParseTelegrams(f.Body)
+			if len(frames) == 0 {
+				if err != nil {
+					log.Printf("ws sml parse (%d bytes, topic=%q): %v", len(f.Body), topic, err)
+				}
 				return
 			}
-			if len(readings) == 0 {
-				return
+			if watchdog != nil {
+				// MQTT backpressure is independent of bridge health. Measure
+				// the next idle interval once we can read from the WS again.
+				watchdog.Stop()
 			}
-			if err := sink.Publish(ctx, readings); err != nil && ctx.Err() == nil {
+			currentBackoff = reconnectDelay
+			if err := publishTelegrams(ctx, sink, frames); err != nil && ctx.Err() == nil {
 				log.Printf("publish: %v", err)
 			}
+			if watchdog != nil {
+				probeWindow = idle
+				probeAt = time.Now().Add(idle)
+				watchdog.Reset(idle)
+			}
 		})
+		if watchdog != nil {
+			watchdog.Stop()
+		}
+		stopStream()
 		if ctx.Err() != nil {
-			return nil
+			return nil, nil
+		}
+		if errors.Is(err, pulse.ErrFirmwareNoWS) {
+			log.Printf("ws not supported by bridge firmware (HTTP 404): falling back to poll")
+			return nil, fmt.Errorf("%w: %w", errFallbackToPoll, err)
 		}
 		if pulse.IsPermanent(err) {
-			if errors.Is(err, pulse.ErrFirmwareNoWS) {
-				log.Printf("ws not supported by bridge firmware (HTTP 404): falling back to poll")
-				return fmt.Errorf("%w: %w", errFallbackToPoll, err)
-			}
 			log.Printf("ws fatal: %v", err)
-			return err
+			return nil, err
 		}
-		if receivedFrames > 0 {
-			currentBackoff = reconnectDelay
-		} else if totalFrames == 0 && errors.Is(err, pulse.ErrIdleTimeout) {
-			probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
-			data, probeErr := c.FetchData(probeCtx)
-			probeCancel()
-			if probeErr == nil && len(data) > 0 {
-				log.Printf("ws: no frames received on /ws (%v), but HTTP polling succeeded (%d bytes); falling back to poll mode", err, len(data))
-				return errFallbackToPoll
-			}
+		if !probeAt.IsZero() && !time.Now().Before(probeAt) {
+			continue
 		}
 
-		// The bridge routinely drops the WS without a close frame (AGENTS.md: every
-		// ~30–60 s). Reconnect after reconnectDelay (default 100ms) so no meter
-		// telegram is missed.
-		var sleepDuration time.Duration
+		delay := currentBackoff
 		if errors.Is(err, pulse.ErrPeerClosed) || errors.Is(err, pulse.ErrIdleTimeout) {
-			sleepDuration = reconnectDelay
+			delay = reconnectDelay
 			currentBackoff = reconnectDelay
 			if verbose {
-				log.Printf("%v, reconnecting in %s", err, sleepDuration)
+				log.Printf("%v, reconnecting in %s", err, delay)
 			}
 		} else {
-			sleepDuration = currentBackoff
-			log.Printf("ws error: %v — reconnecting in %s", err, sleepDuration)
-			currentBackoff *= 2
-			if currentBackoff > 5*time.Second {
-				currentBackoff = 5 * time.Second
-			}
+			log.Printf("ws error: %v — reconnecting in %s", err, delay)
+			currentBackoff = min(currentBackoff, 2500*time.Millisecond) * 2
+		}
+		if !probeAt.IsZero() {
+			delay = min(delay, time.Until(probeAt))
 		}
 		select {
 		case <-ctx.Done():
-			return nil
-		case <-time.After(sleepDuration):
+			return nil, nil
+		case <-time.After(delay):
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 type botConfig struct {
@@ -365,8 +413,8 @@ type botConfig struct {
 }
 
 func validateConfig(cfg botConfig) error {
-	if strings.TrimSpace(cfg.pulseHost) == "" {
-		return errors.New("--pulse-host is required")
+	if err := pulse.ValidateHost(cfg.pulseHost); err != nil {
+		return fmt.Errorf("--pulse-host: %w", err)
 	}
 	if strings.TrimSpace(cfg.pulsePassword) == "" {
 		return errors.New("--pulse-password (or $TIBBER_PULSE_PASSWORD) is required — admin password printed on the bridge sticker")

@@ -1,11 +1,8 @@
 package sml
 
 import (
-	"bufio"
 	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"strings"
 
@@ -17,57 +14,19 @@ type Reading struct {
 	OBIS  string  // human-readable OBIS code, e.g. "1-0:1.8.0*255"
 	Name  string  // mnemonic name (e.g. "energy_import_total"), empty if unknown
 	Value float64 // scaled numeric value, when numeric
+	Bool  *bool   `json:",omitempty"` // set for SML booleans, including false
 	Raw   string  // hex string for octet-string values (e.g. serial number)
 	Unit  string  // unit symbol (W, Wh, V, A, Hz, ...) or empty
 }
 
-// ParseFrames consumes a stream of SML transport frames and returns all
-// readings from every GetListResponse it finds. Partial/garbled trailing
-// frames are skipped silently — the Pulse Bridge web buffer is known to
-// truncate occasionally.
+// ParseFrames returns the flattened readings used by the inspection CLI.
 func ParseFrames(payload []byte) ([]Reading, error) {
-	r := bufio.NewReader(bytes.NewReader(payload))
+	telegrams, err := ParseTelegrams(payload)
 	var out []Reading
-	var firstErr error
-	frames := 0
-	for {
-		buf, err := gosml.TransportRead(r)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			break
-		}
-		frames++
-		// Strip 8-byte start escape + 4-byte end + 4-byte CRC pad.
-		if len(buf) < 16 {
-			continue
-		}
-		messages, err := gosml.FileParse(buf[8 : len(buf)-8])
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-		for _, msg := range messages {
-			list, ok := msg.MessageBody.Data.(gosml.GetListResponse)
-			if !ok {
-				continue
-			}
-			for _, e := range list.ValList {
-				r := entryToReading(e)
-				out = append(out, r)
-				if extras := derivedReadings(r, e); len(extras) > 0 {
-					out = append(out, extras...)
-				}
-			}
-		}
+	for _, readings := range telegrams {
+		out = append(out, readings...)
 	}
-	if len(out) == 0 && firstErr != nil {
-		return nil, firstErr
-	}
-	return out, nil
+	return out, err
 }
 
 func entryToReading(e gosml.ListEntry) Reading {
@@ -78,6 +37,8 @@ func entryToReading(e gosml.ListEntry) Reading {
 		Unit: unitSymbol(e.Unit),
 	}
 	switch e.Value.Typ & gosml.TYPEFIELD {
+	case gosml.TYPEBOOLEAN:
+		r.Bool = &e.Value.DataBoolean
 	case gosml.TYPEINTEGER:
 		scaler := int(e.Scaler)
 		r.Value = float64(e.Value.DataInt) * math.Pow10(scaler)
@@ -168,6 +129,8 @@ func unitSymbol(u uint8) string {
 	case 0x1E:
 		return "Wh"
 	case 0x1F:
+		return "VAh"
+	case 0x20:
 		return "varh"
 	case 0x21:
 		return "A"
@@ -176,6 +139,8 @@ func unitSymbol(u uint8) string {
 	case 0x2C:
 		return "Hz"
 	case 0x09:
+		return "°C"
+	case 0x07:
 		return "s"
 	case 0x06:
 		return "min"

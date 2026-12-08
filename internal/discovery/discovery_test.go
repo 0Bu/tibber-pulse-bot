@@ -51,7 +51,10 @@ func TestBuildConfig(t *testing.T) {
 	if cfg["state_topic"] != "tibber/pulse/readings" {
 		t.Errorf("state_topic = %v", cfg["state_topic"])
 	}
-	if cfg["value_template"] != "{{ value_json.power_total }}" {
+	if cfg["default_entity_id"] != "sensor.tibber_pulse_lgz_81199038_power_total" {
+		t.Errorf("default_entity_id = %v", cfg["default_entity_id"])
+	}
+	if cfg["value_template"] != `{% set v = value_json.get("power_total") if value_json.get('meter_serial') == "LGZ-81199038" else none %}{{ v if v is not none else 'None' }}` {
 		t.Errorf("value_template = %v", cfg["value_template"])
 	}
 	device := cfg["device"].(map[string]any)
@@ -70,7 +73,7 @@ func TestDiagnosticConfig(t *testing.T) {
 	if cfg["entity_category"] != "diagnostic" {
 		t.Errorf("entity_category = %v", cfg["entity_category"])
 	}
-	if cfg["value_template"] != "{{ 'ON' if value_json.bridge_available else 'OFF' }}" {
+	if cfg["value_template"] != `{% set v = value_json.get("bridge_available") if value_json.get('meter_serial') == "LGZ-81199038" else none %}{{ 'ON' if v is true else 'OFF' if v is false else 'None' }}` {
 		t.Errorf("value_template = %v", cfg["value_template"])
 	}
 	if _, ok := cfg["unit_of_measurement"]; ok {

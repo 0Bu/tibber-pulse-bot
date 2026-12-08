@@ -1,6 +1,7 @@
 package pulse
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,95 +13,61 @@ import (
 // Only fields used by the reduced diagnostics document are decoded. Unknown
 // JSON fields are intentionally ignored instead of becoming MQTT/HA noise.
 type Metrics struct {
-	BatteryVoltage        float64 `json:"node_battery_voltage"`
-	Temperature           float64 `json:"node_temperature"`
-	AvgRSSI               float64 `json:"node_avg_rssi"`
-	MeterCorruptCountRecv int     `json:"meter_corrupt_reading_count_recv"`
+	BatteryVoltage        *float64 `json:"node_battery_voltage,omitempty"`
+	Temperature           *float64 `json:"node_temperature,omitempty"`
+	AvgRSSI               *float64 `json:"node_avg_rssi,omitempty"`
+	MeterCorruptCountRecv *int     `json:"meter_corrupt_reading_count_recv,omitempty"`
 }
 
-func (m *Metrics) UnmarshalJSON(data []byte) error {
-	type rawMetrics struct {
-		BatteryVoltage        *float64 `json:"battery_voltage"`
-		NodeBatteryVoltage    *float64 `json:"node_battery_voltage"`
-		Temperature           *float64 `json:"temperature"`
-		NodeTemperature       *float64 `json:"node_temperature"`
-		AvgRSSI               *float64 `json:"avg_rssi"`
-		NodeAvgRSSI           *float64 `json:"node_avg_rssi"`
-		MeterCorruptCountRecv int      `json:"meter_corrupt_reading_count_recv"`
-	}
-	var raw rawMetrics
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if raw.BatteryVoltage != nil {
-		m.BatteryVoltage = *raw.BatteryVoltage
-	} else if raw.NodeBatteryVoltage != nil {
-		m.BatteryVoltage = *raw.NodeBatteryVoltage
-	}
-	if raw.Temperature != nil {
-		m.Temperature = *raw.Temperature
-	} else if raw.NodeTemperature != nil {
-		m.Temperature = *raw.NodeTemperature
-	}
-	if raw.AvgRSSI != nil {
-		m.AvgRSSI = *raw.AvgRSSI
-	} else if raw.NodeAvgRSSI != nil {
-		m.AvgRSSI = *raw.NodeAvgRSSI
-	}
-	m.MeterCorruptCountRecv = raw.MeterCorruptCountRecv
-	return nil
+// Firmware uses both prefixed and unprefixed names for the node measurements.
+type wireMetrics struct {
+	Metrics
+	Voltage *float64 `json:"battery_voltage"`
+	Temp    *float64 `json:"temperature"`
+	RSSI    *float64 `json:"avg_rssi"`
 }
 
-// metricsEnvelope matches the on-the-wire shape with the outer sections:
-// - Legacy firmware: "node_status" and "hub_attachments"
-// - Modern firmware: "node", "ir", and "hub"
 type metricsEnvelope struct {
-	NodeStatus     *Metrics `json:"node_status"`
-	HubAttachments *struct {
-		MeterCorruptReadingCountRecv *int `json:"meter_corrupt_reading_count_recv"`
-	} `json:"hub_attachments"`
-
-	Node *Metrics `json:"node"`
-	IR   *struct {
+	wireMetrics
+	NodeStatus *wireMetrics `json:"node_status"`
+	Node       *wireMetrics `json:"node"`
+	IR         *struct {
 		InvalidMeterReadingsCount *int `json:"invalid_meter_readings_count"`
 	} `json:"ir"`
-	Hub *struct {
-		MeterCorruptReadingCountRecv      *int `json:"meter_corrupt_reading_count_recv"`
-		MeterCorruptReadingCountRecvDelta *int `json:"meter_corrupt_reading_count_received_delta"`
-	} `json:"hub"`
+	Hub            *counterSection `json:"hub"`
+	HubAttachments *counterSection `json:"hub_attachments"`
+}
+
+type counterSection struct {
+	Count *int `json:"meter_corrupt_reading_count_recv"`
 }
 
 func parseMetrics(body []byte) (Metrics, error) {
 	var env metricsEnvelope
-	if err := json.Unmarshal(body, &env); err == nil {
-		if env.Node != nil {
-			m := *env.Node
-			if env.IR != nil && env.IR.InvalidMeterReadingsCount != nil {
-				m.MeterCorruptCountRecv = *env.IR.InvalidMeterReadingsCount
-			} else if env.Hub != nil && env.Hub.MeterCorruptReadingCountRecv != nil {
-				m.MeterCorruptCountRecv = *env.Hub.MeterCorruptReadingCountRecv
-			} else if env.Hub != nil && env.Hub.MeterCorruptReadingCountRecvDelta != nil {
-				m.MeterCorruptCountRecv = *env.Hub.MeterCorruptReadingCountRecvDelta
-			}
-			return m, nil
-		}
-		if env.NodeStatus != nil {
-			m := *env.NodeStatus
-			if env.HubAttachments != nil && env.HubAttachments.MeterCorruptReadingCountRecv != nil {
-				m.MeterCorruptCountRecv = *env.HubAttachments.MeterCorruptReadingCountRecv
-			}
-			return m, nil
-		}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return Metrics{}, fmt.Errorf("metrics decode: %w", err)
 	}
-	var m Metrics
-	if err := json.Unmarshal(body, &m); err != nil {
-		return Metrics{}, fmt.Errorf("metrics decode: %w (%d bytes)", err, len(body))
+	node := cmp.Or(env.Node, env.NodeStatus, &env.wireMetrics)
+	m := Metrics{
+		BatteryVoltage:        cmp.Or(node.Voltage, node.BatteryVoltage),
+		Temperature:           cmp.Or(node.Temp, node.Temperature),
+		AvgRSSI:               cmp.Or(node.RSSI, node.AvgRSSI),
+		MeterCorruptCountRecv: node.MeterCorruptCountRecv,
+	}
+	// HA exposes a cumulative count. A hub's interval delta cannot supply it.
+	if env.IR != nil && env.IR.InvalidMeterReadingsCount != nil {
+		m.MeterCorruptCountRecv = env.IR.InvalidMeterReadingsCount
+	} else if c := cmp.Or(env.Hub, env.HubAttachments); c != nil && c.Count != nil {
+		m.MeterCorruptCountRecv = c.Count
+	}
+	if m == (Metrics{}) {
+		return Metrics{}, errors.New("metrics response contains no supported measurements")
 	}
 	return m, nil
 }
 
 // FetchMetrics polls /node_metrics.json?node_id=N (modern) or /metrics.json?node_id=N (legacy).
-// Returns a flattened struct. Fields not present in either section stay at their Go zero value.
+// Returns a flattened struct. Fields not present in either section are nil.
 func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 	c.mu.Lock()
 	cached := c.metricsEndpoint
@@ -118,7 +85,7 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 		candidates = []string{"/node_metrics.json", "/metrics.json"}
 	}
 
-	var lastErr error
+	var lastErr, decodeErr error
 	for _, ep := range candidates {
 		url := fmt.Sprintf("http://%s%s?node_id=%d", c.host, ep, c.nodeID)
 		body, err := c.get(ctx, url)
@@ -132,7 +99,8 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 
 		m, err := parseMetrics(body)
 		if err != nil {
-			return Metrics{}, err
+			decodeErr = fmt.Errorf("%s: %w", ep, err)
+			continue
 		}
 
 		c.mu.Lock()
@@ -140,6 +108,9 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 		c.mu.Unlock()
 
 		return m, nil
+	}
+	if decodeErr != nil {
+		return Metrics{}, decodeErr
 	}
 	return Metrics{}, lastErr
 }

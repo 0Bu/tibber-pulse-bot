@@ -105,3 +105,5 @@ jobs:
             exit 1
           fi
           echo "fail guards: OK (misconfigurations rejected)"
+      - name: verify rotation, MQTT identities and Kubernetes field types
+        run: /usr/bin/python3 scripts/test-chart.py

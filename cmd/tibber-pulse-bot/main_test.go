@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/0Bu/tibber-pulse-bot/internal/output"
 	"github.com/0Bu/tibber-pulse-bot/internal/pulse"
 	"github.com/0Bu/tibber-pulse-bot/internal/sml"
+	"github.com/coder/websocket"
 )
 
 type memorySink struct {
@@ -72,10 +74,10 @@ func TestLogBridgeStdout(t *testing.T) {
 
 		u := output.BridgeUpdate{
 			Metrics: pulse.Metrics{
-				BatteryVoltage:        3.6,
-				Temperature:           20.0,
-				AvgRSSI:               -70.0,
-				MeterCorruptCountRecv: 1,
+				BatteryVoltage:        new(3.6),
+				Temperature:           new(20.0),
+				AvgRSSI:               new(-70.0),
+				MeterCorruptCountRecv: new(1),
 			},
 			Node:   nil,
 			Status: nil,
@@ -96,13 +98,13 @@ func TestLogBridgeStdout(t *testing.T) {
 		log.SetOutput(&buf)
 
 		st := pulse.Status{}
-		st.WiFi.RSSI = -62
+		st.WiFi.RSSI = new(-62)
 		u := output.BridgeUpdate{
 			Metrics: pulse.Metrics{
-				BatteryVoltage:        3.6,
-				Temperature:           20.0,
-				AvgRSSI:               -70.0,
-				MeterCorruptCountRecv: 0,
+				BatteryVoltage:        new(3.6),
+				Temperature:           new(20.0),
+				AvgRSSI:               new(-70.0),
+				MeterCorruptCountRecv: new(0),
 			},
 			Status: &st,
 		}
@@ -129,7 +131,7 @@ func TestRunPushPermanentErrors(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		err := runPush(ctx, client, sink, 1*time.Second, 100*time.Millisecond, false)
+		_, err := runPush(ctx, client, sink, 1*time.Second, 100*time.Millisecond, false)
 		if !errors.Is(err, pulse.ErrUnauthorized) {
 			t.Fatalf("expected ErrUnauthorized, got: %v", err)
 		}
@@ -148,7 +150,7 @@ func TestRunPushPermanentErrors(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		err := runPush(ctx, client, sink, 1*time.Second, 100*time.Millisecond, false)
+		_, err := runPush(ctx, client, sink, 1*time.Second, 100*time.Millisecond, false)
 		if !errors.Is(err, pulse.ErrFirmwareNoWS) {
 			t.Fatalf("expected ErrFirmwareNoWS, got: %v", err)
 		}
@@ -169,7 +171,7 @@ func TestRunPollPermanentErrors(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 
-		err := runPoll(ctx, client, sink, 50*time.Millisecond)
+		err := runPoll(ctx, client, sink, 50*time.Millisecond, nil)
 		if !errors.Is(err, pulse.ErrUnauthorized) {
 			t.Fatalf("expected ErrUnauthorized, got: %v", err)
 		}
@@ -192,7 +194,7 @@ func TestRunPollPermanentErrors(t *testing.T) {
 			cancel()
 		}()
 
-		err := runPoll(ctx, client, sink, 50*time.Millisecond)
+		err := runPoll(ctx, client, sink, 50*time.Millisecond, nil)
 		if err != nil {
 			t.Fatalf("expected nil error on cancellation, got: %v", err)
 		}
@@ -549,5 +551,129 @@ func TestFallbackSettings(t *testing.T) {
 					gotI, gotR, gotD, tt.wantInterval, tt.wantReadings, tt.wantDia)
 			}
 		})
+	}
+}
+
+func sampleTelegram(t *testing.T) []byte {
+	t.Helper()
+	payload, err := os.ReadFile("../../internal/sml/testdata/power-minus-one.sml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func TestPollPublishesEachTelegram(t *testing.T) {
+	payload := bytes.Repeat(sampleTelegram(t), 2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer ts.Close()
+	sink := &memorySink{}
+	if err := pollOnce(context.Background(), pulse.NewClient(ts.URL, "pass", 1), sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.readings) != 2 {
+		t.Fatalf("got %d publications for two telegrams", len(sink.readings))
+	}
+}
+
+func TestPushFallsBackOnlyWithUsablePollingData(t *testing.T) {
+	payload := sampleTelegram(t)
+	const idle = 120 * time.Millisecond
+	for _, scenario := range []string{"status traffic", "peer closes", "stalled handshake", "valid push then silence", "invalid HTTP payload"} {
+		t.Run(scenario, func(t *testing.T) {
+			var polls atomic.Int32
+			var resumed atomic.Bool
+			var sent atomic.Bool
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/ws" {
+					polls.Add(1)
+					if scenario == "invalid HTTP payload" {
+						_, _ = w.Write([]byte("successful HTTP, invalid SML"))
+					} else {
+						_, _ = w.Write(payload)
+					}
+					return
+				}
+				if scenario == "stalled handshake" {
+					<-r.Context().Done()
+					return
+				}
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				switch scenario {
+				case "peer closes":
+					return
+				case "valid push then silence":
+					if sent.CompareAndSwap(false, true) {
+						body := append([]byte("<topic:test/sml>"), bytes.Repeat(payload, 2)...)
+						if err := conn.Write(r.Context(), websocket.MessageBinary, body); err != nil {
+							return
+						}
+					}
+				case "invalid HTTP payload":
+					// Cancellation after the failed probe proves acquisition
+					// returned to WS rather than committing to poll.
+					if polls.Load() > 0 {
+						resumed.Store(true)
+						cancel()
+						return
+					}
+				}
+				for {
+					if err := conn.Write(r.Context(), websocket.MessageBinary, []byte("<topic:status>healthy")); err != nil {
+						return
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
+			}))
+			defer ts.Close()
+			sink := &memorySink{}
+			client := pulse.NewClient(ts.URL, "pass", 1)
+			firstPoll, err := runPush(ctx, client, sink, idle, 20*time.Millisecond, false)
+			cancel()
+			if polls.Load() == 0 {
+				t.Fatal("no HTTP probe")
+			}
+			if scenario == "invalid HTTP payload" {
+				if err != nil || len(firstPoll) > 0 || !resumed.Load() {
+					t.Fatalf("expected WS to resume after invalid HTTP data, got %d frames, error %v", len(firstPoll), err)
+				}
+				return
+			}
+			if !errors.Is(err, errFallbackToPoll) || len(firstPoll) != 1 {
+				t.Fatalf("expected fallback with the first HTTP telegram, got %d and %v", len(firstPoll), err)
+			}
+			if scenario == "valid push then silence" && len(sink.readings) != 2 {
+				t.Fatalf("got %d publications for two WS telegrams", len(sink.readings))
+			}
+		})
+	}
+}
+
+func TestPollUsesProbeBatchWithoutRefetch(t *testing.T) {
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	sink := &memorySink{}
+	first := [][]sml.Reading{{{Name: "power_total", Value: 18}}}
+	err := runPoll(ctx, pulse.NewClient(ts.URL, "pass", 1), sink, time.Hour, first)
+	if err != nil || len(sink.readings) != 1 || requests.Load() != 0 {
+		t.Fatalf("first batch: %d publications, %d refetches, error %v", len(sink.readings), requests.Load(), err)
 	}
 }
