@@ -18,7 +18,7 @@ Verify the Home Assistant MQTT Discovery integration contracts:
 ```bash
 go test -v ./internal/sml -run TestObisNamesHaveDiscoverySpecs
 go test -v ./internal/discovery
-go test -v ./internal/output -run "TestDiscovery|TestRetainedCleanupAfterRestartAndLateReplay|TestEnumerateRetainedConfigs|TestMQTTSinkClosePublishesOffline"
+go test -v ./internal/output -run "TestDiscovery|TestRetainedCleanupAfterRestartAndLateReplay|TestMeterHandover|TestMQTTSinkClosePublishesOffline"
 go test -v ./cmd/tibber-pulse-bot -run TestCalculateExpiration
 ```
 
