@@ -2,9 +2,14 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
 
 	"github.com/0Bu/tibber-pulse-bot/internal/sml"
 	gosml "github.com/andig/gosml"
@@ -232,6 +237,49 @@ func TestRunCLI(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), "Usage:") {
 			t.Errorf("expected Usage in stderr, got: %s", stderr.String())
+		}
+	})
+}
+
+func TestSlowPipePreservesAllTelegrams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		frame := buildSampleSMLFrame()
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		go func() {
+			defer writer.Close()
+			if _, err := writer.Write(frame); err != nil {
+				return
+			}
+			time.Sleep(4 * time.Second)
+			_, _ = writer.Write(frame)
+		}()
+
+		var stdout, stderr strings.Builder
+		code := run(nil, reader, &stdout, &stderr)
+		if code != 0 || strings.Count(stdout.String(), "power_total") != 2 {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+		}
+	})
+}
+
+func TestInspectionIOErrors(t *testing.T) {
+	failure := errors.New("test I/O failure")
+	t.Run("stdin read", func(t *testing.T) {
+		var stderr strings.Builder
+		got := run(nil, iotest.ErrReader(failure), io.Discard, &stderr)
+		if got != 1 || !strings.Contains(stderr.String(), "error reading stdin: "+failure.Error()) {
+			t.Fatalf("exit %d, stderr %q", got, stderr.String())
+		}
+	})
+	t.Run("table write", func(t *testing.T) {
+		r, w := io.Pipe()
+		r.CloseWithError(failure)
+		defer w.Close()
+		var stderr strings.Builder
+		got := run([]string{"-hex", hex.EncodeToString(buildSampleSMLFrame())}, nil, w, &stderr)
+		if got != 1 || !strings.Contains(stderr.String(), "error writing table: "+failure.Error()) {
+			t.Fatalf("exit %d, stderr %q", got, stderr.String())
 		}
 	})
 }

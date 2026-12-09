@@ -37,7 +37,8 @@ To decode a binary or hex dump file `telegram.sml`:
 go run ./cmd/sml-inspect -file telegram.sml
 ```
 
-Or pipe a live reading directly from the local bridge:
+Or pipe a reading directly from the local bridge. The CLI reads a batch
+through EOF, then prints all decoded telegrams together:
 
 ```bash
 curl -s -u "admin:$TIBBER_PULSE_PASSWORD" "http://<bridge-ip>/node_data.json?node_id=1" | go run ./cmd/sml-inspect

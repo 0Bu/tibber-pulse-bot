@@ -3,6 +3,7 @@ package sml
 import (
 	"bytes"
 	"encoding/binary"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -81,5 +82,52 @@ func TestDecoderFieldBudget(t *testing.T) {
 	d := decoder{data: []byte{0x72, 0x01, 0x01}, fieldsLeft: 2}
 	if _, err := d.field(0); err == nil || !strings.Contains(err.Error(), "field limit") {
 		t.Fatalf("field budget not enforced: %v", err)
+	}
+}
+
+func TestResponseHeaderAndOBISIdentifiers(t *testing.T) {
+	serverOBIS := []byte{7, 1, 0, 96, 1, 0, 255}
+	deviceOBIS := []byte{7, 1, 0, 0, 0, 9, 255}
+	const raw = "0a014c475a0104d6ffbe"
+	for _, tc := range []struct {
+		name         string
+		explicitOBIS []byte
+		changeHeader bool
+		want         map[string]string
+	}{
+		{"matching header establishes alias without changing raw identity", deviceOBIS, false, map[string]string{"device_id": raw, "server_id": raw}},
+		{"different device ID keeps established precedence", deviceOBIS, true, map[string]string{"device_id": raw}},
+		{"explicit server ID overrides a different header", serverOBIS, true, map[string]string{"server_id": raw, "meter_serial": "LGZ-81199038", "manufacturer": "LGZ"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := buildTestSMLFrame()
+			entry := bytes.Index(frame, serverOBIS)
+			copy(frame[entry:], tc.explicitOBIS)
+			if tc.changeHeader {
+				id := []byte{0x0b, 0x0a, 1, 'L', 'G', 'Z', 1, 4, 0xd6, 0xff, 0xbe}
+				headerID := bytes.Index(frame[:entry], id)
+				frame[headerID+len(id)-1]++
+			}
+			msg := frame[8 : len(frame)-8-int(frame[len(frame)-3])]
+			binary.BigEndian.PutUint16(msg[len(msg)-3:], gosml.Crc16Calculate(msg, len(msg)-4))
+			binary.BigEndian.PutUint16(frame[len(frame)-2:], gosml.Crc16Calculate(frame, len(frame)-2))
+			readings, err := ParseFrames(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := map[string]string{}
+			for _, r := range readings {
+				if r.Raw == "" {
+					continue
+				}
+				if _, ok := ids[r.Name]; ok {
+					t.Fatalf("duplicate identifier %q", r.Name)
+				}
+				ids[r.Name] = r.Raw
+			}
+			if !maps.Equal(ids, tc.want) {
+				t.Fatalf("identifiers %v, want %v", ids, tc.want)
+			}
+		})
 	}
 }

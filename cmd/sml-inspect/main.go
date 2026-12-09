@@ -1,15 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/0Bu/tibber-pulse-bot/internal/sml"
 )
@@ -46,35 +45,27 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error reading file %s: %v\n", *fileArg, err)
 			return 1
 		}
-		cleaned := strings.TrimSpace(string(data))
-		cleanedNoSpace := strings.Join(strings.Fields(cleaned), "")
-		if decoded, err := hex.DecodeString(cleanedNoSpace); err == nil && len(decoded) >= 16 {
-			payload = decoded
-		} else {
-			payload = data
+		payload = decodeInput(data)
+	case fs.NArg() > 0:
+		// First non-flag positional argument treated as hex string.
+		cleaned := strings.Join(strings.Fields(fs.Arg(0)), "")
+		payload, err = hex.DecodeString(cleaned)
+		if err != nil {
+			fmt.Fprintf(stderr, "error decoding hex argument: %v\n", err)
+			return 1
 		}
 	default:
-		if fs.NArg() > 0 {
-			// First non-flag positional argument treated as hex string
-			cleaned := strings.Join(strings.Fields(fs.Arg(0)), "")
-			payload, err = hex.DecodeString(cleaned)
-			if err != nil {
-				fmt.Fprintf(stderr, "error decoding hex argument: %v\n", err)
-				return 1
-			}
-		} else if data, err := readStdinWithTimeout(stdin); err == nil && len(data) > 0 {
-			cleaned := strings.TrimSpace(string(data))
-			cleanedNoSpace := strings.Join(strings.Fields(cleaned), "")
-			if decoded, err := hex.DecodeString(cleanedNoSpace); err == nil && len(decoded) >= 16 {
-				payload = decoded
-			} else {
-				payload = data
-			}
-		} else {
-			fmt.Fprintf(stderr, "Usage: sml-inspect [-hex <hex-string> | -file <path> | stdin | <hex-string>]\n")
+		data, err := readStdin(stdin)
+		if err != nil {
+			fmt.Fprintf(stderr, "error reading stdin: %v\n", err)
+			return 1
+		}
+		if len(data) == 0 {
+			fmt.Fprintln(stderr, "Usage: sml-inspect [-hex <hex-string> | -file <path> | stdin | <hex-string>]")
 			fs.PrintDefaults()
 			return 1
 		}
+		payload = decodeInput(data)
 	}
 
 	readings, err := sml.ParseFrames(payload)
@@ -97,9 +88,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	fmt.Fprintf(stdout, "Decoded %d readings from %d bytes payload:\n", len(readings), len(payload))
-	fmt.Fprintf(stdout, "%-24s %-20s %-15s %s\n", "NAME", "OBIS", "VALUE", "RAW")
-	fmt.Fprintln(stdout, strings.Repeat("-", 75))
+	table := bufio.NewWriter(stdout)
+	fmt.Fprintf(table, "Decoded %d readings from %d bytes payload:\n", len(readings), len(payload))
+	fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", "NAME", "OBIS", "VALUE", "RAW")
+	fmt.Fprintln(table, strings.Repeat("-", 75))
 	for _, r := range readings {
 		valStr := ""
 		if r.Bool != nil {
@@ -111,37 +103,37 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				valStr = fmt.Sprintf("%.3f", r.Value)
 			}
 		}
-		fmt.Fprintf(stdout, "%-24s %-20s %-15s %s\n", r.Name, r.OBIS, valStr, r.Raw)
+		fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", r.Name, r.OBIS, valStr, r.Raw)
+	}
+	if err := table.Flush(); err != nil {
+		fmt.Fprintf(stderr, "error writing table: %v\n", err)
+		return 1
 	}
 	return 0
 }
 
-func readStdinWithTimeout(r io.Reader) ([]byte, error) {
+// A file or pipe can contain either a raw capture or whitespace-separated hex.
+func decodeInput(data []byte) []byte {
+	cleaned := strings.Join(strings.Fields(string(data)), "")
+	if decoded, err := hex.DecodeString(cleaned); err == nil && len(decoded) >= 16 {
+		return decoded
+	}
+	return data
+}
+
+func readStdin(r io.Reader) ([]byte, error) {
 	if r == nil {
-		return nil, errors.New("stdin is nil")
+		return nil, nil
 	}
-	if f, isFile := r.(*os.File); isFile {
+	if f, ok := r.(*os.File); ok {
 		stat, err := f.Stat()
-		if err == nil && (stat.Mode()&os.ModeCharDevice) != 0 {
-			return nil, errors.New("interactive terminal")
-		}
-	}
-	ch := make(chan []byte, 1)
-	errCh := make(chan error, 1)
-	go func() {
-		data, err := io.ReadAll(r)
 		if err != nil {
-			errCh <- err
-			return
+			return nil, err
 		}
-		ch <- data
-	}()
-	select {
-	case data := <-ch:
-		return data, nil
-	case err := <-errCh:
-		return nil, err
-	case <-time.After(3 * time.Second):
-		return nil, errors.New("stdin read timeout")
+		if stat.Mode()&os.ModeCharDevice != 0 {
+			return nil, nil
+		}
 	}
+	// EOF delimits the batch, which can contain several telegrams.
+	return io.ReadAll(r)
 }

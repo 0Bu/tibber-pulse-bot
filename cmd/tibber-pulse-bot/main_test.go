@@ -677,3 +677,40 @@ func TestPollUsesProbeBatchWithoutRefetch(t *testing.T) {
 		t.Fatalf("first batch: %d publications, %d refetches, error %v", len(sink.readings), requests.Load(), err)
 	}
 }
+
+func TestPartialDiagnostics(t *testing.T) {
+	origOutput := log.Writer()
+	defer log.SetOutput(origOutput)
+	for _, tc := range []struct {
+		name, node, status, want string
+	}{
+		{"both remaining sources", `{"available":false,"last_data_ms":0}`, `{"wifi_status":{"rssi":0}}`, "wifiRSSI=0dBm corrupt=n/a available=no lastData=0s"},
+		{"node only", `{"available":true}`, "", "wifiRSSI=n/a corrupt=n/a available=yes lastData=n/a"},
+		{"status only", "", `{"wifi_status":{"rssi":-53}}`, "wifiRSSI=-53dBm corrupt=n/a available=n/a lastData=n/a"},
+		{"no observed fields", `{}`, `{}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/nodes.json" && tc.node != "":
+					_, _ = w.Write([]byte(tc.node))
+				case r.URL.Path == "/status.json" && tc.status != "":
+					_, _ = w.Write([]byte(tc.status))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+			var buf bytes.Buffer
+			log.SetOutput(&buf)
+			pollDiagnostics(context.Background(), pulse.NewClient(ts.URL, "pass", 1), nil)
+			if tc.want == "" {
+				if strings.Contains(buf.String(), "bridge: V=") {
+					t.Fatalf("published an empty update: %s", buf.String())
+				}
+			} else if !strings.Contains(buf.String(), "bridge: V=n/a T=n/a meterRSSI=n/a "+tc.want) {
+				t.Fatalf("unexpected diagnostics: %s", buf.String())
+			}
+		})
+	}
+}

@@ -1,12 +1,14 @@
 package pulse
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,6 +37,7 @@ func TestCleanHost(t *testing.T) {
 }
 
 func TestHTTPClientEndpoints(t *testing.T) {
+	telegram := testTelegram(t)
 	const testPass = "secret123"
 	expectedAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:"+testPass))
 
@@ -51,7 +54,7 @@ func TestHTTPClientEndpoints(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("fake-sml-data"))
+			_, _ = w.Write(telegram)
 
 		case "/metrics.json":
 			w.Header().Set("Content-Type", "application/json")
@@ -105,13 +108,13 @@ func TestHTTPClientEndpoints(t *testing.T) {
 
 	ctx := context.Background()
 
-	t.Run("FetchData", func(t *testing.T) {
-		data, err := client.FetchData(ctx)
+	t.Run("FetchTelegrams", func(t *testing.T) {
+		frames, err := client.FetchTelegrams(ctx)
 		if err != nil {
-			t.Fatalf("FetchData error: %v", err)
+			t.Fatalf("FetchTelegrams error: %v", err)
 		}
-		if string(data) != "fake-sml-data" {
-			t.Errorf("FetchData payload = %q, want fake-sml-data", string(data))
+		if len(frames) != 1 {
+			t.Fatalf("got %d decoded telegrams, want 1", len(frames))
 		}
 	})
 
@@ -156,7 +159,7 @@ func TestHTTPClientEndpoints(t *testing.T) {
 
 	t.Run("Authentication failure", func(t *testing.T) {
 		badClient := NewClient(server.URL, "wrongpass", 1)
-		_, err := badClient.FetchData(ctx)
+		_, err := badClient.FetchTelegrams(ctx)
 		if err == nil {
 			t.Fatal("want HTTP 401 error, got nil")
 		}
@@ -252,6 +255,7 @@ func TestIsPeerCloseNilSafety(t *testing.T) {
 }
 
 func TestModernFirmwareEndpoints(t *testing.T) {
+	telegram := testTelegram(t)
 	nodeDataHits := 0
 	nodeMetricsHits := 0
 
@@ -260,7 +264,7 @@ func TestModernFirmwareEndpoints(t *testing.T) {
 		case "/node_data.json":
 			nodeDataHits++
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("modern-sml-data"))
+			_, _ = w.Write(telegram)
 		case "/node_metrics.json":
 			nodeMetricsHits++
 			w.Header().Set("Content-Type", "application/json")
@@ -291,22 +295,22 @@ func TestModernFirmwareEndpoints(t *testing.T) {
 	client := NewClient(server.URL, "pass", 1)
 	ctx := context.Background()
 
-	// 1. FetchData hits /node_data.json
-	data, err := client.FetchData(ctx)
+	// 1. FetchTelegrams hits /node_data.json
+	frames, err := client.FetchTelegrams(ctx)
 	if err != nil {
-		t.Fatalf("FetchData error: %v", err)
+		t.Fatalf("FetchTelegrams error: %v", err)
 	}
-	if string(data) != "modern-sml-data" {
-		t.Errorf("FetchData payload = %q, want modern-sml-data", string(data))
+	if len(frames) != 1 {
+		t.Fatalf("got %d decoded telegrams, want 1", len(frames))
 	}
 	if nodeDataHits != 1 {
 		t.Errorf("nodeDataHits = %d, want 1", nodeDataHits)
 	}
 
-	// 2. Subsequent FetchData uses cached endpoint
-	_, err = client.FetchData(ctx)
+	// 2. Subsequent FetchTelegrams uses cached endpoint
+	_, err = client.FetchTelegrams(ctx)
 	if err != nil {
-		t.Fatalf("second FetchData error: %v", err)
+		t.Fatalf("second FetchTelegrams error: %v", err)
 	}
 	if nodeDataHits != 2 {
 		t.Errorf("nodeDataHits = %d, want 2", nodeDataHits)
@@ -336,6 +340,7 @@ func TestModernFirmwareEndpoints(t *testing.T) {
 }
 
 func TestLegacyFirmwareFallback(t *testing.T) {
+	telegram := testTelegram(t)
 	legacyDataHits := 0
 	legacyMetricsHits := 0
 
@@ -344,7 +349,7 @@ func TestLegacyFirmwareFallback(t *testing.T) {
 		case "/data.json":
 			legacyDataHits++
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("legacy-sml-data"))
+			_, _ = w.Write(telegram)
 		case "/metrics.json":
 			legacyMetricsHits++
 			w.Header().Set("Content-Type", "application/json")
@@ -369,21 +374,21 @@ func TestLegacyFirmwareFallback(t *testing.T) {
 	ctx := context.Background()
 
 	// Modern endpoint fails (404), falls back to legacy /data.json
-	data, err := client.FetchData(ctx)
+	frames, err := client.FetchTelegrams(ctx)
 	if err != nil {
-		t.Fatalf("FetchData error: %v", err)
+		t.Fatalf("FetchTelegrams error: %v", err)
 	}
-	if string(data) != "legacy-sml-data" {
-		t.Errorf("FetchData payload = %q, want legacy-sml-data", string(data))
+	if len(frames) != 1 {
+		t.Fatalf("got %d decoded telegrams, want 1", len(frames))
 	}
 	if legacyDataHits != 1 {
 		t.Errorf("legacyDataHits = %d, want 1", legacyDataHits)
 	}
 
-	// Subsequent FetchData uses cached /data.json without testing /node_data.json
-	_, err = client.FetchData(ctx)
+	// Subsequent FetchTelegrams uses cached /data.json without testing /node_data.json
+	_, err = client.FetchTelegrams(ctx)
 	if err != nil {
-		t.Fatalf("second FetchData error: %v", err)
+		t.Fatalf("second FetchTelegrams error: %v", err)
 	}
 	if legacyDataHits != 2 {
 		t.Errorf("legacyDataHits = %d, want 2", legacyDataHits)
@@ -402,6 +407,7 @@ func TestLegacyFirmwareFallback(t *testing.T) {
 }
 
 func TestEndpointCacheInvalidationOn404(t *testing.T) {
+	telegram := testTelegram(t)
 	modernActive := false
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -409,14 +415,14 @@ func TestEndpointCacheInvalidationOn404(t *testing.T) {
 			// Legacy firmware active
 			if r.URL.Path == "/data.json" {
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("legacy"))
+				_, _ = w.Write(telegram)
 				return
 			}
 		} else {
 			// Firmware updated to modern
 			if r.URL.Path == "/node_data.json" {
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("modern"))
+				_, _ = w.Write(bytes.Repeat(telegram, 2))
 				return
 			}
 		}
@@ -428,17 +434,17 @@ func TestEndpointCacheInvalidationOn404(t *testing.T) {
 	ctx := context.Background()
 
 	// Initial poll caches /data.json
-	data, err := client.FetchData(ctx)
-	if err != nil || string(data) != "legacy" {
-		t.Fatalf("expected legacy, got %s, err=%v", string(data), err)
+	frames, err := client.FetchTelegrams(ctx)
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("expected one legacy telegram, got %d, err=%v", len(frames), err)
 	}
 
 	// Firmware update occurs: /data.json now returns 404, /node_data.json is active
 	modernActive = true
 
-	data, err = client.FetchData(ctx)
-	if err != nil || string(data) != "modern" {
-		t.Fatalf("expected modern after invalidation, got %s, err=%v", string(data), err)
+	frames, err = client.FetchTelegrams(ctx)
+	if err != nil || len(frames) != 2 {
+		t.Fatalf("expected two modern telegrams, got %d, err=%v", len(frames), err)
 	}
 }
 
@@ -457,8 +463,8 @@ func TestRejectInvalidBridgeAddresses(t *testing.T) {
 			t.Errorf("accepted %q", address)
 		}
 		client := NewClient(address, "test", 1)
-		if _, err := client.FetchData(t.Context()); !errors.Is(err, client.hostErr) || err == nil {
-			t.Errorf("FetchData(%q): %v", address, err)
+		if _, err := client.FetchTelegrams(t.Context()); !errors.Is(err, client.hostErr) || err == nil {
+			t.Errorf("FetchTelegrams(%q): %v", address, err)
 		}
 		if err := client.StreamFrames(t.Context(), 0, nil); !errors.Is(err, client.hostErr) || err == nil {
 			t.Errorf("StreamFrames(%q): %v", address, err)
@@ -466,28 +472,48 @@ func TestRejectInvalidBridgeAddresses(t *testing.T) {
 	}
 }
 
-func TestFetchDataSkipsEmptyOrHTML(t *testing.T) {
-	for _, reply := range []string{"", "<!doctype html><title>Bridge</title>"} {
-		var modernHits atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/node_data.json" {
-				modernHits.Add(1)
-				_, _ = io.WriteString(w, reply)
-				return
+func testTelegram(t *testing.T) []byte {
+	t.Helper()
+	telegram, err := os.ReadFile("../sml/testdata/power-minus-one.sml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return telegram
+}
+
+func TestFetchTelegramsSkipsUnusableData(t *testing.T) {
+	telegram := testTelegram(t)
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{"empty", nil},
+		{"HTML", []byte("<!doctype html><title>Bridge</title>")},
+		{"JSON error", []byte(`{"error":"unknown endpoint"}`)},
+		{"truncated SML", telegram[:16]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var modernHits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/node_data.json" {
+					modernHits.Add(1)
+					_, _ = w.Write(tc.reply)
+					return
+				}
+				_, _ = w.Write(telegram)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, "test", 1)
+			for range 2 {
+				frames, err := client.FetchTelegrams(t.Context())
+				if err != nil || len(frames) != 1 || frames[0][0].Value != -1 {
+					t.Fatalf("got %v, err=%v", frames, err)
+				}
 			}
-			_, _ = io.WriteString(w, "legacy-data")
-		}))
-		t.Cleanup(server.Close)
-		client := NewClient(server.URL, "test", 1)
-		for range 2 {
-			data, err := client.FetchData(t.Context())
-			if err != nil || string(data) != "legacy-data" {
-				t.Fatalf("got %q, err=%v", data, err)
+			if modernHits.Load() != 1 {
+				t.Errorf("did not cache valid legacy endpoint")
 			}
-		}
-		if modernHits.Load() != 1 {
-			t.Errorf("did not cache legacy endpoint after reply %q", reply)
-		}
+		})
 	}
 }
 
@@ -496,7 +522,7 @@ func TestHTTPResponseLimit(t *testing.T) {
 		_, _ = io.WriteString(w, strings.Repeat("x", maxBridgeResponse+1))
 	}))
 	defer server.Close()
-	_, err := NewClient(server.URL, "test", 1).FetchData(t.Context())
+	_, err := NewClient(server.URL, "test", 1).FetchTelegrams(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected size error, got %v", err)
 	}
@@ -561,5 +587,31 @@ func TestOptionalNodeAndStatusFields(t *testing.T) {
 	}
 	if s.WiFi.RSSI != nil {
 		t.Error("absent rssi was filled")
+	}
+}
+
+func TestFetchTelegramsReplacesCachedUnusableRoute(t *testing.T) {
+	telegram := testTelegram(t)
+	var modernHits, legacyHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/node_data.json" {
+			if modernHits.Add(1) > 1 {
+				_, _ = io.WriteString(w, `{"error":"unavailable"}`)
+				return
+			}
+		} else {
+			legacyHits.Add(1)
+		}
+		_, _ = w.Write(telegram)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "test", 1)
+	for range 3 {
+		if _, err := client.FetchTelegrams(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if modernHits.Load() != 2 || legacyHits.Load() != 2 {
+		t.Errorf("modern requests=%d, legacy requests=%d; want 2 each", modernHits.Load(), legacyHits.Load())
 	}
 }

@@ -90,7 +90,7 @@ scan_commits() {
 
 scan_changes() {
   local path rc
-  git diff --cached --name-only -z --diff-filter=ACMT > "$tmp/paths" || fail "cannot inspect staged paths"
+  git diff --cached --no-renames --name-only -z --diff-filter=ACMT > "$tmp/paths" || fail "cannot inspect staged paths"
   check_paths "$tmp/paths"
   git diff --cached --no-renames > "$tmp/patch" || fail "cannot inspect staged changes"
   check_content "$tmp/patch"

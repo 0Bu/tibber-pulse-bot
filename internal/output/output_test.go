@@ -885,3 +885,104 @@ func TestSplitTelegramIdentityAliases(t *testing.T) {
 		}
 	}
 }
+
+func publishedState(t *testing.T, client *fakeMQTTClient, topic string) map[string]any {
+	t.Helper()
+	msg, ok := client.message(topic)
+	if !ok {
+		t.Fatalf("no publication on %s", topic)
+	}
+	var state map[string]any
+	if err := json.Unmarshal([]byte(msg.payload), &state); err != nil {
+		t.Fatalf("invalid state on %s: %v", topic, err)
+	}
+	return state
+}
+
+func TestMeterHandoverRetriesBeforeAnonymousReadings(t *testing.T) {
+	client := &failTombstone{fakeMQTTClient: newFakeMQTTClient()}
+	m := newTestMQTTSink(client.fakeMQTTClient, "homeassistant")
+	m.client = client
+	ctx := context.Background()
+	if err := m.Publish(ctx, []sml.Reading{{Name: "server_id", Raw: "0101"}, {Name: "energy_import_total", Value: 400}}); err != nil {
+		t.Fatal(err)
+	}
+	client.fail = true
+	if err := m.Publish(ctx, []sml.Reading{{Name: "server_id", Raw: "0202"}, {Name: "energy_import_total", Value: 10}}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected tombstone failure, got %v", err)
+	}
+	if err := m.Publish(ctx, []sml.Reading{{Name: "energy_import_total", Value: 11}}); err != nil {
+		t.Fatal(err)
+	}
+	state := publishedState(t, client.fakeMQTTClient, "tibber/pulse/readings")
+	if state["meter_serial"] != "0202" || state["energy_import_total"] != float64(11) {
+		t.Errorf("anonymous replacement reading attributed incorrectly: %v", state)
+	}
+	oldTopic := discovery.ConfigTopic("homeassistant", "energy_import_total", discovery.Sensors["energy_import_total"], discovery.Device{MeterSerial: "0101"})
+	if msg, ok := client.message(oldTopic); !ok || !msg.retain || msg.payload != "" {
+		t.Errorf("old config was not retracted: %#v", msg)
+	}
+}
+
+func TestUnlinkedMeterIDs(t *testing.T) {
+	for _, tc := range []struct{ first, other string }{{"server_id", "device_id"}, {"device_id", "server_id"}} {
+		t.Run(tc.first+" to "+tc.other, func(t *testing.T) {
+			client := newFakeMQTTClient()
+			m := newTestMQTTSink(client, "homeassistant")
+			ctx := context.Background()
+			publish := func(value float64, ids ...sml.Reading) map[string]any {
+				t.Helper()
+				if err := m.Publish(ctx, append(ids, sml.Reading{Name: "energy_import_total", Value: value})); err != nil {
+					t.Fatal(err)
+				}
+				state := publishedState(t, client, "tibber/pulse/readings")
+				if state["energy_import_total"] != value {
+					t.Fatalf("raw reading missing: %v", state)
+				}
+				return state
+			}
+			first := sml.Reading{Name: tc.first, Raw: "0101"}
+			other := sml.Reading{Name: tc.other, Raw: "0202"}
+			if state := publish(400, first); state["meter_serial"] != "0101" {
+				t.Fatal(state)
+			}
+			for _, ids := range [][]sml.Reading{{other}, {other}, nil} {
+				if state := publish(11, ids...); state["meter_serial"] != nil {
+					t.Fatalf("unverified reading attributed to %v", state)
+				}
+			}
+			if err := m.PublishBridgeUpdate(ctx, BridgeUpdate{Metrics: pulse.Metrics{BatteryVoltage: ptr(3.0)}}); err != nil {
+				t.Fatal(err)
+			}
+			diagnostics := publishedState(t, client, "tibber/pulse/diagnostics")
+			if diagnostics["meter_serial"] != nil || diagnostics["bridge_battery_voltage"] != 3.0 {
+				t.Fatalf("unverified diagnostics: %v", diagnostics)
+			}
+			// A co-observed known ID verifies the second ID as an alias.
+			if state := publish(401, first, other); state["meter_serial"] != "0101" {
+				t.Fatal(state)
+			}
+			if state := publish(402, other); state["meter_serial"] != "0101" {
+				t.Fatalf("verified alias lost: %v", state)
+			}
+		})
+	}
+}
+
+func TestConflictingMeterIDAliases(t *testing.T) {
+	m := newTestMQTTSink(newFakeMQTTClient(), "homeassistant")
+	m.observeMeter(map[string]any{"meter_serial": "LGZ-1", "server_id": "0101", "device_id": "0202"})
+	for _, observation := range []map[string]any{
+		{"server_id": "0303", "device_id": "0202"},
+		{"server_id": "0101", "device_id": "0404"},
+	} {
+		m.observeMeter(observation)
+		if !m.identityUncertain || m.device.MeterSerial != "LGZ-1" || m.serverID != "0101" || m.deviceID != "0202" {
+			t.Fatalf("conflicting IDs accepted: %+v", observation)
+		}
+	}
+	m.observeMeter(map[string]any{"server_id": "0101", "device_id": "0202"})
+	if m.identityUncertain || m.device.MeterSerial != "LGZ-1" {
+		t.Fatal("confirmed IDs did not restore association")
+	}
+}

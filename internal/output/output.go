@@ -1,6 +1,7 @@
 package output
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -178,6 +179,8 @@ type MQTTSink struct {
 	closed                 bool
 	onlinePending          bool
 	serverID, deviceID     string
+	identityUncertain      bool
+	discoverySerial        string // identity owning readingsDiscovered and diagnosticsDiscovered
 	replayMu               sync.Mutex
 	retained               map[string]retainedEntity
 	pending                map[string]retainedEntity
@@ -278,18 +281,17 @@ func (m *MQTTSink) markForReannounce() {
 func (m *MQTTSink) Publish(ctx context.Context, readings []sml.Reading) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	state := readingState(readings)
+	if m.discoveryPrefix != "" {
+		// Record the identity even when MQTT is temporarily unavailable. The
+		// next telegram may contain measurements without any identifier.
+		m.observeMeter(state)
+	}
 	if err := m.publishAvailability(ctx); err != nil {
 		return err
 	}
-	state := readingState(readings)
-	if m.discoveryPrefix != "" {
-		if err := m.prepareDiscovery(ctx); err != nil {
-			return err
-		}
-		if err := m.updateMeter(ctx, state); err != nil {
-			return err
-		}
-		if err := m.clearStaleConfigs(ctx); err != nil {
+	if m.discoveryPrefix != "" && !m.identityUncertain {
+		if err := m.reconcileDiscovery(ctx); err != nil {
 			return err
 		}
 		if m.device.MeterSerial != "" {
@@ -343,43 +345,42 @@ func readingState(readings []sml.Reading) map[string]any {
 	return out
 }
 
-// Only commit the new identity after the broker has acknowledged every old
-// tombstone. Retrying after a partial handover is idempotent.
-func (m *MQTTSink) updateMeter(ctx context.Context, state map[string]any) error {
+// observeMeter tracks the meter indicated by the stream, independently of
+// which discovery publications the broker has acknowledged.
+func (m *MQTTSink) observeMeter(state map[string]any) {
 	serial, _ := state["meter_serial"].(string)
 	server, _ := state["server_id"].(string)
 	device, _ := state["device_id"].(string)
+	if serial == "" && server == "" && device == "" {
+		return
+	}
+	comparesServer := server != "" && m.serverID != ""
+	comparesDevice := device != "" && m.deviceID != ""
+	matches := (comparesServer && server == m.serverID) || (comparesDevice && device == m.deviceID)
+	changes := (comparesServer && server != m.serverID) || (comparesDevice && device != m.deviceID)
 	if serial == "" {
 		switch {
-		case server != "" && server != m.serverID:
-			serial = server
-			// A device_id learned later may be an alias of the known server_id.
-		// Once learned, its change identifies a replacement even on a meter
-		// that never sends a server_id.
-		case server == "" && device != "" && device != m.deviceID && (m.device.MeterSerial == "" || m.deviceID != ""):
-			serial = device
-		default:
+		case m.device.MeterSerial == "" || (changes && !matches):
+			serial = cmp.Or(server, device)
+		case matches && !changes:
 			serial = m.device.MeterSerial
+		default:
+			// A new kind of ID alone could be an alias or a replacement.
+			// Likewise, two known ID types can give conflicting evidence.
+			// Keep raw data flowing without assigning it to the old meter.
+			m.identityUncertain = true
+			return
 		}
 	}
+	m.identityUncertain = false
 	if serial != m.device.MeterSerial {
-		for name := range m.readingsDiscovered {
-			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Sensors[name], m.device)
-			if err := m.publish(ctx, topic, true, ""); err != nil {
-				return err
-			}
-			delete(m.readingsDiscovered, name)
-		}
-		for name := range m.diagnosticsDiscovered {
-			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Diagnostics[name], m.device)
-			if err := m.publish(ctx, topic, true, ""); err != nil {
-				return err
-			}
-			delete(m.diagnosticsDiscovered, name)
+		// A decoded serial may replace a fallback identifier for this same
+		// meter. Preserve verified aliases only with corroborating evidence.
+		if !matches || changes {
+			m.serverID, m.deviceID = "", ""
 		}
 		m.device.MeterSerial = serial
 		m.device.Manufacturer = ""
-		m.serverID, m.deviceID = "", ""
 	}
 	if server != "" {
 		m.serverID = server
@@ -391,7 +392,31 @@ func (m *MQTTSink) updateMeter(ctx context.Context, state map[string]any) error 
 		m.device.Manufacturer = name
 		m.markForReannounce()
 	}
-	return nil
+}
+
+func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
+	if err := m.prepareDiscovery(ctx); err != nil {
+		return err
+	}
+	if m.discoverySerial != m.device.MeterSerial {
+		old := discovery.Device{MeterSerial: m.discoverySerial}
+		for name := range m.readingsDiscovered {
+			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Sensors[name], old)
+			if err := m.publish(ctx, topic, true, ""); err != nil {
+				return err
+			}
+			delete(m.readingsDiscovered, name)
+		}
+		for name := range m.diagnosticsDiscovered {
+			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Diagnostics[name], old)
+			if err := m.publish(ctx, topic, true, ""); err != nil {
+				return err
+			}
+			delete(m.diagnosticsDiscovered, name)
+		}
+		m.discoverySerial = m.device.MeterSerial
+	}
+	return m.clearStaleConfigs(ctx)
 }
 
 func isCleanManufacturer(s string) bool {
@@ -443,11 +468,8 @@ func (m *MQTTSink) PublishBridgeUpdate(ctx context.Context, u BridgeUpdate) erro
 	if u.Node != nil && u.Node.EUI != "" {
 		m.legacyEUI = u.Node.EUI
 	}
-	if m.discoveryPrefix != "" {
-		if err := m.prepareDiscovery(ctx); err != nil {
-			return err
-		}
-		if err := m.clearStaleConfigs(ctx); err != nil {
+	if m.discoveryPrefix != "" && !m.identityUncertain {
+		if err := m.reconcileDiscovery(ctx); err != nil {
 			return err
 		}
 		if m.device.MeterSerial != "" {

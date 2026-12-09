@@ -40,7 +40,8 @@ bash .agents/skills/live-test/scripts/run_live_test.sh
    - Pipes into `cmd/sml-inspect` and requires a decoded meter serial, server ID or device ID.
 4. **WebSocket Push Mode (`/ws`)**:
    - Runs `tibber-pulse-bot` live in push mode (`--ws-idle-timeout 5s --interval 3s --reconnect-delay 100ms`) for 12s.
-   - Verifies decoded telegrams and accepts automatic push-to-poll fallback when bridge firmware leaves `/ws` silent (set `LIVE_TEST_REQUIRE_PUSH=1` to fail on fallback).
+   - Verifies decoded telegrams and reports whether the stdout process published via WebSocket or switched to polling. Set `LIVE_TEST_REQUIRE_PUSH=1` to require a confirmed WebSocket publication and reject a switch to polling in each bot process.
 5. **Live MQTT round-trip** (required; `LIVE_TEST_SKIP_MQTT=1` skips explicitly):
    - Needs `mosquitto_pub`/`mosquitto_sub` and a broker (`$MQTT_HOST`, arg 4) that accepts connections; otherwise the run **fails**. `LIVE_TEST_SKIP_MQTT=1` skips it explicitly, and the summary then says so — such a run does not satisfy the `$live-test` merge gate.
    - Uses per-run state and discovery prefixes under `tibber-livetest/<run-id>/`. Checks meter readings, usable diagnostics, online and offline status, and the availability topic in the discovery configs.
+   - Checks the independent MQTT process log for its own WebSocket publication or polling fallback. In strict mode both the stdout and MQTT processes must complete the sample window on WebSocket.

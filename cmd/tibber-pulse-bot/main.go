@@ -174,21 +174,6 @@ func runPoll(ctx context.Context, c *pulse.Client, sink output.Sink, interval ti
 	return nil
 }
 
-func fetchTelegrams(ctx context.Context, c *pulse.Client) ([][]sml.Reading, error) {
-	body, err := c.FetchData(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("fetch: %w", err)
-	}
-	frames, err := sml.ParseTelegrams(body)
-	if len(frames) == 0 {
-		if err != nil {
-			return nil, fmt.Errorf("sml parse (got %d bytes): %w", len(body), err)
-		}
-		return nil, fmt.Errorf("no readings in %d byte SML payload", len(body))
-	}
-	return frames, nil
-}
-
 func publishTelegrams(ctx context.Context, sink output.Sink, frames [][]sml.Reading) error {
 	var firstErr error
 	for _, readings := range frames {
@@ -203,47 +188,49 @@ func publishTelegrams(ctx context.Context, sink output.Sink, frames [][]sml.Read
 }
 
 func pollOnce(ctx context.Context, c *pulse.Client, sink output.Sink) error {
-	frames, err := fetchTelegrams(ctx, c)
+	frames, err := c.FetchTelegrams(ctx)
 	if err != nil {
 		return err
 	}
 	return publishTelegrams(ctx, sink, frames)
 }
 
-// runMetrics polls the three endpoints that back the reduced diagnostics set.
-// Each source is independent; only the metrics endpoint is required.
-func runMetrics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTTSink, interval time.Duration) {
-	pollAndPublish := func() {
-		fctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-
-		var u output.BridgeUpdate
-		var err error
-
-		u.Metrics, err = c.FetchMetrics(fctx)
-		if err != nil {
-			log.Printf("metrics fetch: %v", err)
-			return // Metrics is the only one we hard-require
-		}
-		if n, err := c.FetchNode(fctx); err != nil {
-			log.Printf("node fetch: %v", err)
-		} else {
-			u.Node = &n
-		}
-		if s, err := c.FetchStatus(fctx); err != nil {
-			log.Printf("status fetch: %v", err)
-		} else {
-			u.Status = &s
-		}
-		if mqttSink != nil {
-			if err := mqttSink.PublishBridgeUpdate(ctx, u); err != nil {
-				log.Printf("diagnostics publish: %v", err)
-			}
-			return
-		}
-		logBridgeStdout(u)
+// Each endpoint has its own HTTP timeout so a slow request cannot consume the
+// time budget of the other sources. Keep bridge requests sequential.
+func pollDiagnostics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTTSink) {
+	var u output.BridgeUpdate
+	metrics, metricsErr := c.FetchMetrics(ctx)
+	if metricsErr != nil {
+		log.Printf("metrics fetch: %v", metricsErr)
+	} else {
+		u.Metrics = metrics
 	}
-	pollAndPublish()
+	if n, err := c.FetchNode(ctx); err != nil {
+		log.Printf("node fetch: %v", err)
+	} else {
+		u.Node = &n
+	}
+	if s, err := c.FetchStatus(ctx); err != nil {
+		log.Printf("status fetch: %v", err)
+	} else {
+		u.Status = &s
+	}
+	hasNodeData := u.Node != nil && (u.Node.Available != nil || u.Node.LastDataMS != nil)
+	hasWiFiData := u.Status != nil && u.Status.WiFi.RSSI != nil
+	if ctx.Err() != nil || (metricsErr != nil && !hasNodeData && !hasWiFiData) {
+		return
+	}
+	if mqttSink != nil {
+		if err := mqttSink.PublishBridgeUpdate(ctx, u); err != nil {
+			log.Printf("diagnostics publish: %v", err)
+		}
+		return
+	}
+	logBridgeStdout(u)
+}
+
+func runMetrics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTTSink, interval time.Duration) {
+	pollDiagnostics(ctx, c, mqttSink)
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -251,7 +238,7 @@ func runMetrics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTTSink,
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			pollAndPublish()
+			pollDiagnostics(ctx, c, mqttSink)
 		}
 	}
 }
@@ -293,6 +280,7 @@ var errFallbackToPoll = errors.New("ws does not deliver SML frames; falling back
 // A successful HTTP probe returns the first poll batch so it is published once,
 // with the poll-mode expiration settings. A 404 can switch modes without a probe.
 func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, reconnectDelay time.Duration, verbose bool) ([][]sml.Reading, error) {
+	reportedPush := false
 	currentBackoff := reconnectDelay
 	var probeAt time.Time
 	probeWindow := min(idle, 15*time.Second)
@@ -302,7 +290,7 @@ func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, recon
 
 	for ctx.Err() == nil {
 		if !probeAt.IsZero() && !time.Now().Before(probeAt) {
-			frames, err := fetchTelegrams(ctx, c)
+			frames, err := c.FetchTelegrams(ctx)
 			if err == nil {
 				log.Printf("ws: no usable SML telegram; HTTP polling returned %d telegram(s)", len(frames))
 				return frames, errFallbackToPoll
@@ -343,8 +331,13 @@ func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, recon
 				watchdog.Stop()
 			}
 			currentBackoff = reconnectDelay
-			if err := publishTelegrams(ctx, sink, frames); err != nil && ctx.Err() == nil {
-				log.Printf("publish: %v", err)
+			if err := publishTelegrams(ctx, sink, frames); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("publish: %v", err)
+				}
+			} else if verbose && !reportedPush {
+				log.Print("ws: published first SML telegram")
+				reportedPush = true
 			}
 			if watchdog != nil {
 				probeWindow = idle

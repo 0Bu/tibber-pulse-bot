@@ -263,6 +263,16 @@ secret_line > "$root_repo/config.txt"
 fixture_commit "$root_repo" root
 expect 2 "root commit password is rejected" scan_fixture "$root_repo"
 
+rename_repo="$t/renamed"
+fixture_init "$rename_repo"
+printf 'sample\n' > "$rename_repo/sample.txt"
+fixture_commit "$rename_repo" "add sample"
+git -C "$rename_repo" config diff.renames true
+git -C "$rename_repo" mv sample.txt .env.production
+expect 2 "pre-commit rejects forbidden destination of a rename" scan_fixture "$rename_repo" --pre-commit
+git -C "$rename_repo" mv .env.production renamed.txt
+expect 0 "pre-commit accepts allowed destination of a rename" scan_fixture "$rename_repo" --pre-commit
+
 stage_repo="$t/staged"
 fixture_init "$stage_repo"
 secret_line > "$stage_repo/config.txt"
@@ -425,6 +435,66 @@ expect 0 "second page of files was read" grep -q 'files?per_page=100&page=2$' "$
 expect 0 "second page of commits was read" grep -q 'commits?per_page=100&page=2$' "$t/api-urls"
 printf '[]' > "$t/api-files-second"
 expect 2 "missing second page of files blocks a merge" api_merge
+
+# A retry can recover a tag whose dispatch failed, even after a later release.
+# An older *untagged* commit must never receive the next version number.
+release_repo="$t/release"
+fixture_init "$release_repo"
+git init -q --bare "$t/release-origin"
+git -C "$release_repo" remote add origin "$t/release-origin"
+release() { (cd "$release_repo" && "$REPO_ROOT/scripts/release-tag.sh" "$1"); }
+release_is() {
+  local result
+  result=$(release "$1") && [[ "$result" = "$2" ]]
+}
+first=$(git -C "$release_repo" rev-parse HEAD)
+expect 0 "initial release tag" release_is "$first" v0.1.0
+git -C "$release_repo" commit -q --allow-empty -m "delayed release"
+older=$(git -C "$release_repo" rev-parse HEAD)
+git -C "$release_repo" commit -q --allow-empty -m "newer release"
+newer=$(git -C "$release_repo" rev-parse HEAD)
+expect 0 "release a descendant of the latest tag" release_is "$newer" v0.1.1
+expect 0 "retry missing dispatch for original tag" release_is "$first" v0.1.0
+expect 0 "superseded untagged commit yields no dispatch" release_is "$older" ""
+expect 1 "superseded commit did not consume the next tag" git -C "$release_repo" show-ref --verify --quiet refs/tags/v0.1.2
+git -C "$release_repo" checkout -qb divergent "$first"
+git -C "$release_repo" commit -q --allow-empty -m "diverged release history"
+expect 1 "reject divergent commit history" release HEAD
+git -C "$release_repo" checkout -q main
+git -C "$release_repo" commit -q --allow-empty -m "manual minor release"
+git -C "$release_repo" tag -a v0.2.0 -m "manual minor release"
+git -C "$release_repo" push -q origin refs/tags/v0.2.0
+expect 0 "reuse annotated remote tag after dispatch failure" release_is HEAD v0.2.0
+git --git-dir="$t/release-origin" update-ref refs/tags/v0.2.0 "$first"
+expect 1 "remote release tag revision must match expected commit" release HEAD
+
+registry="$t/registry"
+mkdir -p "$registry"
+cat > "$registry/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$REGISTRY_CASE" in
+  found|wrong|missing-platform)
+    jq -n --arg amd "$REVISION" --arg arm "$ARM_REVISION" '
+      def config($sha): {config:{Labels:{"org.opencontainers.image.revision":$sha}}};
+      {"linux/amd64": config($amd)} + (if $arm=="" then {} else {"linux/arm64":config($arm)} end)' ;;
+  empty) exit 0 ;;
+  missing) echo "ERROR: $4: not found" >&2; exit 1 ;;
+  *) echo "registry unavailable" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$registry/docker"
+release_image() {
+  local result
+  result=$(PATH="$registry:$PATH" REGISTRY_CASE="$1" REVISION="$newer" ARM_REVISION="$2" \
+    "$REPO_ROOT/scripts/release-image-exists.sh" example.org/bot:1.0.0 "$newer") || return 1
+  [[ "$result" = "$3" ]]
+}
+expect 0 "unpublished release can be built" release_image missing "" false
+expect 0 "retry keeps the published digest" release_image found "$newer" true
+expect 1 "mismatched platform revision stops publication" release_image wrong "$first" true
+expect 1 "missing platform stops publication" release_image missing-platform "" true
+expect 1 "empty registry metadata stops publication" release_image empty "" true
+expect 1 "registry outage stops publication" release_image unavailable "" false
 
 # --- check-drift.sh ----------------------------------------------------------
 expect 0 "repository tree has no drift" scripts/check-drift.sh
