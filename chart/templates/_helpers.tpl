@@ -26,7 +26,7 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{/* Only public ciphertext or a non-secret revision may be used for a marker. */}}
 {{- define "tibber-pulse-bot.rotationMarker" -}}
 {{- $revision := default .Release.Revision .Values.pulse.passwordRevision | toString -}}
-{{- with .Values.pulse.sealedSecret.encryptedPassword -}}
+{{- with (.Values.pulse.sealedSecret | default dict).encryptedPassword -}}
 {{- $revision = . -}}
 {{- end -}}
 {{- printf "revision-%s" ($revision | sha256sum | trunc 32) -}}

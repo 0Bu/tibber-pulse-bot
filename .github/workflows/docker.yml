@@ -112,7 +112,17 @@ jobs:
             type=ref,event=pr
             type=semver,pattern={{version}}
 
+      - name: Check for an already published release
+        id: published
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_IMAGE: ${{ steps.meta.outputs.tags }}
+        run: |
+          present=$(scripts/release-image-exists.sh "$RELEASE_IMAGE" "$(git rev-parse HEAD)")
+          echo "present=$present" >> "$GITHUB_OUTPUT"
+
       - name: Build and push
+        if: steps.published.outputs.present != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .

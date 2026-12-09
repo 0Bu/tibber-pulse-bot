@@ -15,15 +15,20 @@ Releases are **automated** — for the normal case you do not tag by hand (see
 1. Merge a code change to `main`. `release.yml` triggers on pushes that touch
    `**.go` (except `*_test.go` and `cmd/sml-inspect/**`, which are not in the
    image), `go.mod`, `go.sum`, `Dockerfile`, or `.dockerignore` — doc / chart / workflow / test-only
-   changes do **not** release. Runs are serialized (`concurrency: release`), so
-   two close merges get consecutive tags.
+   changes do **not** release. GitHub runs one release at a time and keeps at most one
+   pending run. A burst of merges may therefore ship together in one release.
 2. `release.yml` reads the latest `vX.Y.Z` tag, bumps the **patch**
    (`X.Y.(Z+1)`, or `v0.1.0` if no tag exists yet), and pushes that tag as
    `github-actions[bot]`. A retry reuses the release tag already pointing at that
    commit and checks its remote target before dispatching the image build.
+   An untagged commit already included in a newer release is skipped. A commit
+   on a history that diverges from the latest release stops the workflow.
 3. It dispatches `docker.yml` at that tag. The build verifies the expected commit, runs govulncheck, builds
    `linux/amd64,linux/arm64`, and pushes **exactly one** image tag `:X.Y.Z` to
    GHCR — no `:latest`, no floating `:X` / `:X.Y`, no `:main`, no bare `:<sha>`.
+   On retry, if that image already exists and both platform revisions match the
+   release commit, the workflow reuses it and continues to the Renovate dispatch.
+   A historical tag runs the Docker workflow stored at that revision.
 4. `docker.yml` then dispatches `renovate.yaml`, which opens a PR bumping the
    chart (`values.yaml` tag + `Chart.yaml`), `docker-compose.yml`, and the
    pinned digest in the docs to the new `X.Y.Z@sha256:<digest>`. Those bumps are

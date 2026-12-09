@@ -131,32 +131,42 @@ with subprocess.Popen(sys.argv[2:]) as proc:
     sys.exit(f"Bot exited during the sample window (status {proc.returncode})")
 PYRUN
 }
-PUSH_LOG=$(run_for 12 "$work/bot" --pulse-host "$BRIDGE_IP" --pulse-node "$NODE_ID" \
-  --mode push --ws-idle-timeout 5s --interval 3s --reconnect-delay 100ms 2>&1) || { tail -n 5 <<< "$PUSH_LOG" >&2; exit 1; }
+check_transport() {
+  local label=$1 logfile=$2
+  if grep -Fq 'switching to poll mode' "$logfile"; then
+    if [[ "${LIVE_TEST_REQUIRE_PUSH:-}" == 1 ]]; then
+      echo "  ✗ $label switched to HTTP polling (LIVE_TEST_REQUIRE_PUSH=1)." >&2
+      return 1
+    fi
+    echo "  ! $label used the HTTP polling fallback"
+  elif grep -Fq 'ws: published first SML telegram' "$logfile"; then
+    echo "  ✓ $label published a WebSocket telegram"
+  else
+    echo "  ✗ $label had no confirmed acquisition transport" >&2
+    return 1
+  fi
+}
+PUSH_LOG="$work/stdout-bot.log"
+run_for 12 "$work/bot" --pulse-host "$BRIDGE_IP" --pulse-node "$NODE_ID" \
+  --mode push -v --ws-idle-timeout 5s --interval 3s --reconnect-delay 100ms >"$PUSH_LOG" 2>&1 || { tail -n 5 "$PUSH_LOG" >&2; exit 1; }
 
-TELEGRAM_COUNT=$(echo "$PUSH_LOG" | grep -c -E 'readings\)' || true)
+TELEGRAM_COUNT=$(grep -cF 'readings)' "$PUSH_LOG" || true)
 if [[ $TELEGRAM_COUNT -eq 0 ]]; then
   echo "  ✗ No telegram received in 12 seconds" >&2
-  echo "$PUSH_LOG" | tail -n 5 >&2
+  tail -n 5 "$PUSH_LOG" >&2
   exit 1
 fi
 echo "  ✓ Received $TELEGRAM_COUNT telegram(s) in 12 seconds"
-SAMPLE=$(echo "$PUSH_LOG" | grep -E 'power_total' | head -n1 | tr -d ' ' || true)
+check_transport "Stdout run" "$PUSH_LOG"
+SAMPLE=$(grep -m1 'power_total' "$PUSH_LOG" | tr -d ' ' || true)
 if [[ -n "$SAMPLE" ]]; then
   echo "  ✓ Sample reading: $SAMPLE"
 else
-  echo "  ! No power_total in the push telegrams (meter PIN not entered?)"
+  echo "  ! No power_total in the telegrams (meter PIN not entered?)"
 fi
 
-if echo "$PUSH_LOG" | grep -q 'bridge:'; then
-  echo "  ✓ Diagnostics:    $(echo "$PUSH_LOG" | grep 'bridge:' | head -n1)"
-fi
-if grep -q 'switching to poll mode' <<< "$PUSH_LOG"; then
-  if [[ "${LIVE_TEST_REQUIRE_PUSH:-}" == 1 ]]; then
-    echo "  ✗ Readings came via the poll fallback (LIVE_TEST_REQUIRE_PUSH=1)." >&2
-    exit 1
-  fi
-  echo "  ! Bridge /ws sent no SML frames; automatic push→poll fallback verified"
+if grep -q 'bridge:' "$PUSH_LOG"; then
+  echo "  ✓ Diagnostics:    $(grep -m1 'bridge:' "$PUSH_LOG")"
 fi
 
 # 5. Optional MQTT round-trip. Uses its own topic/discovery prefix and client id
@@ -192,10 +202,11 @@ else
   MQTT_FAIL=0
   run_for 15 "$work/bot" \
     --pulse-host "$BRIDGE_IP" --pulse-node "$NODE_ID" \
-    --ws-idle-timeout 5s --interval 3s \
+    --mode push -v --ws-idle-timeout 5s --interval 3s \
     --mqtt-host "$MQTT_HOST" --mqtt-topic "$LT_PREFIX" \
     --mqtt-client-id "tibber-pulse-bot-livetest-$$" \
     --metrics-interval 2s --ha-discovery --ha-discovery-prefix "$LT_DISCOVERY" --quiet > "$work/mqtt-bot.log" 2>&1 || { tail -n 5 "$work/mqtt-bot.log" >&2; MQTT_FAIL=1; }
+  check_transport "MQTT run" "$work/mqtt-bot.log" || MQTT_FAIL=1
   wait "$SUB_PID" 2>/dev/null || true
 
   check() { grep -qE "$1" "$MQTT_LOG" && echo "  ✓ $2" || { echo "  ✗ $2" >&2; MQTT_FAIL=1; }; }

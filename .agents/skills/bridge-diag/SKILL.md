@@ -16,15 +16,16 @@ All endpoints require HTTP Basic Auth with username `admin` and the 9-character 
 ```bash
 # Modern firmware
 curl -s -o /dev/null -w "%{http_code}\n" -u "admin:${TIBBER_PULSE_PASSWORD:?missing}" "http://<bridge-ip>/node_data.json?node_id=1"
-# Legacy firmware (only if the above returns 404)
+# Legacy firmware (try this if the modern route yields no meter readings)
 curl -s -o /dev/null -w "%{http_code}\n" -u "admin:$TIBBER_PULSE_PASSWORD" "http://<bridge-ip>/data.json?node_id=1"
 ```
 
-- `200`: Success (AP webserver enabled, password correct).
+- `200`: The route answered. Decode the body with `sml-inspect` to confirm it contains meter readings.
 - `401`: Password incorrect.
 - `404` on both: Node ID not found or invalid route (ensure `.json` suffix is present).
-  `404` on only one is normal — the bot (`pulse.Client.FetchData`) tries
-  `/node_data.json` first, falls back to `/data.json`, and caches whichever works.
+  `404` on only one is normal. The bot tries `/node_data.json` first and
+  caches the route that delivers decodable readings. If the cached route
+  later delivers unusable data, the bot tries the other route again.
 - Connection refused / timeout: Bridge not reachable on LAN or webserver not enabled.
 
 ## 2. Query Bridge Diagnostics & Nodes

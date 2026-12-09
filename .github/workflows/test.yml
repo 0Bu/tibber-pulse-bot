@@ -37,6 +37,8 @@ jobs:
         run: go vet ./...
       - name: test
         run: go test ./...
+      - name: live-test transport checks
+        run: scripts/test-live-transport.sh
       # Mechanical doc drift (flags, chart values, image pins, paths, skills,
       # cited test names) and proof that the merge-policy scripts can still fail.
       - name: doc drift

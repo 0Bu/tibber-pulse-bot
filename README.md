@@ -195,7 +195,11 @@ meter telegram, the bot probes the HTTP data endpoint. At startup it waits up
 to 15 seconds (less with a shorter idle timeout). After the first usable
 telegram it waits for the configured idle timeout. Status traffic and repeated
 disconnects cannot postpone the probe. A timed fallback requires a decodable
-meter reading from HTTP. Set the idle timeout to zero to disable timed probes.
+meter reading from HTTP. In both polling and timed probes, the bot caches a
+data endpoint only after decoding meter readings. If that endpoint later
+returns an error document or a damaged telegram with no usable readings,
+the bot tries the other endpoint. Set the idle timeout to zero to disable
+timed probes.
 
 ## CLI flags
 
@@ -226,7 +230,7 @@ The bot publishes all live state on two non-retained MQTT topics plus one
 retained availability topic:
 
 - `<topic-prefix>/readings` — one JSON object per SML telegram
-- `<topic-prefix>/diagnostics` — one JSON object per `--metrics-interval`
+- `<topic-prefix>/diagnostics` — one JSON object per `--metrics-interval` when at least one diagnostic value is available
 - `<topic-prefix>/status` — retained `online` / `offline`; `online` on every
   (re)connect, `offline` on clean shutdown and as MQTT Last Will on a crash
 
@@ -277,7 +281,10 @@ link, or WiFi problem:
 | `bridge_temperature` | Pulse node temperature [°C] |
 | `corrupt_readings` | Corrupt telegram counter |
 
-A missing diagnostic field represents an unknown value. Zero and false are valid measurements. The corrupt-reading counter requires a cumulative firmware counter.
+If one endpoint fails, the bot publishes the fields available from the
+others. A missing diagnostic field represents an unknown value. Zero and
+false are valid measurements. The corrupt-reading counter requires a
+cumulative firmware counter.
 
 No per-value state topics are emitted. Home Assistant discovery still uses one
 retained config topic per entity, as required by HA, but every measurement
@@ -317,6 +324,13 @@ When discovery is enabled, state documents include the identified meter's
 `meter_serial`. The discovery templates use this identity so that a replacement
 meter cannot feed the previous meter's history. A missing field is shown as
 unknown. Existing entity unique IDs remain stable.
+
+If one telegram identifies the meter by server ID and a later one supplies
+only an unfamiliar device ID, they could come from different meters. Until
+a comparable identifier resolves the change, raw readings and diagnostics
+continue on MQTT without a `meter_serial` and the Home Assistant entities
+show unknown. After a confirmed replacement, the bot retries cleanup of the
+old discovery configs before publishing readings under the new serial.
 
 For automatic cleanup of older discovery configurations, grant the bot
 `SUBSCRIBE` on `<ha-discovery-prefix>/+/+/config` and permission to remove

@@ -220,24 +220,34 @@ func responseReadings(response field) ([]Reading, error) {
 		return nil, errors.New("invalid SML GetListResponse")
 	}
 	var out []Reading
-	hasID := false
+	hasServerID := false
+	var deviceID []byte
 	for _, item := range response.children[4].children {
 		e, err := listEntry(item)
 		if err != nil {
 			return nil, err
 		}
 		r := entryToReading(e)
-		hasID = hasID || ((r.Name == "server_id" || r.Name == "device_id") && r.Raw != "")
+		switch r.Name {
+		case "server_id":
+			hasServerID = hasServerID || r.Raw != ""
+		case "device_id":
+			deviceID = e.Value.DataBytes
+		}
 		out = append(out, r)
 		out = append(out, derivedReadings(r, e)...)
 	}
-	// Keep established device identifiers when the meter sends explicit OBIS
-	// identifiers. Otherwise the response header identifies the meter.
 	id := response.children[1]
-	if len(out) > 0 && !hasID && id.kind == gosml.TYPEOCTETSTRING && len(id.data) > 0 {
-		r := Reading{Name: "server_id", Raw: fmt.Sprintf("%x", id.data)}
-		out = append(out, r)
-		out = append(out, derivedReadings(r, gosml.ListEntry{Value: gosml.Value{DataBytes: id.data}})...)
+	if len(out) > 0 && !hasServerID && id.kind == gosml.TYPEOCTETSTRING && len(id.data) > 0 {
+		// If the device ID repeats the response's server ID, both identify
+		// this meter. Preserve its established raw discovery identifier.
+		if len(deviceID) == 0 || bytes.Equal(deviceID, id.data) {
+			r := Reading{Name: "server_id", Raw: fmt.Sprintf("%x", id.data)}
+			out = append(out, r)
+			if len(deviceID) == 0 {
+				out = append(out, derivedReadings(r, gosml.ListEntry{Value: gosml.Value{DataBytes: id.data}})...)
+			}
+		}
 	}
 	return out, nil
 }

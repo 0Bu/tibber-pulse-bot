@@ -9,7 +9,10 @@ import yaml
 def render(release="on", namespace="default", **values):
     cmd = ["helm", "template", release, "chart", "--namespace", namespace]
     for key, value in {"pulse.host": "bridge", "mqtt.host": "broker", **values}.items():
-        cmd.extend(["--set-string", f"{key}={value}"])
+        if value is None:
+            cmd.extend(["--set", f"{key}=null"])
+        else:
+            cmd.extend(["--set-string", f"{key}={value}"])
     result = subprocess.run(cmd, check=True, capture_output=True, text=True)
     return {doc["kind"]: doc for doc in yaml.safe_load_all(result.stdout)}
 
@@ -39,6 +42,17 @@ def main():
     # A publicly visible marker must never be a verifier for the inline password.
     same_revision = render(**{"pulse.password": "different-fixture"})
     assert check_managed(same_revision, same_revision["Secret"]["stringData"]) == marker
+
+    without_sealed = {"pulse.sealedSecret": None}
+    assert render(**inline, **without_sealed) == first
+    existing = {"pulse.existingSecret": "external"}
+    assert render(**existing, **without_sealed) == render(**existing)
+    try:
+        render(**without_sealed)
+    except subprocess.CalledProcessError as err:
+        assert "exactly one" in err.stderr
+    else:
+        raise AssertionError("no password source configured")
 
     sealed_markers = []
     for ciphertext in ["ciphertext-a", "ciphertext-b"]:
