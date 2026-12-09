@@ -4,7 +4,6 @@ services:
     # (docker-compose changes intentionally do NOT trigger a tag/build).
     # To build from source instead, see "Run with Docker" in the README.
     image: ghcr.io/0bu/tibber-pulse-bot:1.0.52@sha256:ed79c8061a07619291f8d253dffb76cccba103c170296418d90269c1ab0f9073
-    container_name: tibber-pulse-bot
     restart: unless-stopped
     # Same hardening as the Helm chart (AGENTS.md > Container Security).
     read_only: true
@@ -18,6 +17,7 @@ services:
       - --mqtt-host=${MQTT_HOST:?set MQTT_HOST in .env}
       - --mqtt-port=${MQTT_PORT:-1883}
       - --mqtt-topic=${MQTT_TOPIC:-tibber/pulse}
+      - --mqtt-client-id=${MQTT_CLIENT_ID:-${COMPOSE_PROJECT_NAME:-tibber-pulse-bot}}
       - --reconnect-delay=100ms
     logging:
       driver: json-file

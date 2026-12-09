@@ -26,7 +26,7 @@ go test -v ./cmd/tibber-pulse-bot -run TestCalculateExpiration
 
 When modifying discovery definitions in `internal/discovery/discovery.go` or the
 MQTT sink in `internal/output/output.go`:
-- **Identifiers**: Both readings and diagnostics must reference `identifiers: [ dev.MeterSerial ]` (e.g. `["LGZ-81199038"]`).
+- **Identifiers**: Both readings and diagnostics must identify the same device by `dev.MeterSerial` (e.g. `LGZ-81199038`). For meters with raw IDs, check that retained discovery can restore the established entity IDs after a restart.
 - **Entity Categories**: Diagnostic sensors (bridge battery voltage, bridge temperature, router WiFi RSSI, meter link RSSI) MUST specify `entity_category: "diagnostic"`.
 - **Unique IDs**: Must follow the convention `tibber_pulse_<meter_serial>_<sensor_slug>` (lower-case, sanitized alphanumeric).
 - **Parity**: If a new OBIS reading is added in `obisNames`, add a matching `SensorSpec` to `discovery.Sensors` (unless it is a string-valued metadata field like `manufacturer`, `meter_serial`, `device_id`, or `server_id`).

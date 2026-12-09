@@ -143,6 +143,26 @@ docker compose logs -f
 `.env` is git-ignored. Compose uses the values from it for both the bridge
 password (env var) and CLI flags (substituted into `command:`).
 
+Compose assigns container names per project and uses the project name as the
+MQTT client ID. The default topic prefix is `tibber/pulse`. For multiple
+meters on a shared broker, give each meter a **distinct `MQTT_TOPIC`** so its
+readings, diagnostics, and retained availability have separate topics.
+
+For example, set the bridge connection and `MQTT_TOPIC=meters/house` in
+`.env.house`, and the other bridge and `MQTT_TOPIC=meters/garage` in
+`.env.garage`. Start each as its own project.
+
+```bash
+docker compose -p house --env-file .env.house up -d
+docker compose -p garage --env-file .env.garage up -d
+```
+
+MQTT client IDs must be unique across all hosts using the broker. If two hosts
+use the same project name, set a distinct `MQTT_CLIENT_ID` in each env file.
+For compatibility with brokers that accept only the required MQTT 3.1.1 ID
+format, choose 1–23 ASCII letters or digits for the project name or client ID
+(for example, `meterGarage1` for `MQTT_CLIENT_ID`).
+
 ## Run as a binary
 
 ```bash
@@ -196,10 +216,10 @@ to 15 seconds (less with a shorter idle timeout). After the first usable
 telegram it waits for the configured idle timeout. Status traffic and repeated
 disconnects cannot postpone the probe. A timed fallback requires a decodable
 meter reading from HTTP. In both polling and timed probes, the bot caches a
-data endpoint only after decoding meter readings. If that endpoint later
-returns an error document or a damaged telegram with no usable readings,
-the bot tries the other endpoint. Set the idle timeout to zero to disable
-timed probes.
+data endpoint only after decoding meter readings. If an HTTP 200 response
+ends before the full body arrives, exceeds the size limit, or contains no
+decodable readings, the bot tries the other endpoint. Set the idle timeout
+to zero to disable timed probes.
 
 ## CLI flags
 
@@ -334,9 +354,13 @@ old discovery configs before publishing readings under the new serial.
 
 For automatic cleanup of older discovery configurations, grant the bot
 `SUBSCRIBE` on `<ha-discovery-prefix>/+/+/config` and permission to remove
-its own retained configurations. If enumeration is denied, manually remove
-retained configurations for the retired meter or legacy Bridge device from
-the broker. When upgrading and replacing a meter together, clear the retired
+its own retained configurations. The bot also uses those configs to recover
+the existing Home Assistant identity of a meter with separate raw server and
+device IDs. At startup it waits up to one second for matching retained
+evidence before choosing a fallback ID and continues checking late arrivals.
+If the broker denies read access, a restart can give such a meter a new HA
+entity, and retired meter or legacy Bridge configs need manual removal.
+When upgrading and replacing a meter together, clear the retired
 meter's old configs first. Earlier templates accept a reading before the
 broker has finished replaying those configs for cleanup.
 

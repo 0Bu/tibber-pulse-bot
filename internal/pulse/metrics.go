@@ -90,8 +90,11 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 		url := fmt.Sprintf("http://%s%s?node_id=%d", c.host, ep, c.nodeID)
 		body, err := c.get(ctx, url)
 		if err != nil {
+			if ctx.Err() != nil {
+				return Metrics{}, ctx.Err()
+			}
 			lastErr = err
-			if errors.Is(err, ErrNotFound) {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, errInvalidResponseBody) {
 				continue
 			}
 			return Metrics{}, err

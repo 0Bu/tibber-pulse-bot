@@ -17,11 +17,11 @@ pulse:
   #
   # 2) sealed-secret ciphertext checked into git (recommended for GitOps);
   #    requires the bitnami sealed-secrets controller running in-cluster.
-  #    Encrypt with:
-  #      echo -n 'XXXX-XXXX' | kubeseal --raw \
-  #        --name <release-name> --namespace <ns> \
-  #        --controller-namespace kube-system
-  #    paste the output here:
+  #    For example, with fullnameOverride=meter-east installed in energy:
+  #      printf '%s' "$TIBBER_PULSE_PASSWORD" | kubeseal --raw --scope strict \
+  #        --name meter-east --namespace energy --controller-namespace kube-system
+  #    Use the rendered SealedSecret name: fullnameOverride or the release name,
+  #    truncated to 63 characters with one trailing hyphen removed. Paste the output here:
   sealedSecret:
     encryptedPassword: ""
     # Optional: override the SealedSecret scope. Default scope is

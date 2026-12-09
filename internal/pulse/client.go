@@ -19,6 +19,8 @@ import (
 // ErrNotFound indicates the requested bridge endpoint was not found (HTTP 404).
 var ErrNotFound = errors.New("pulse: endpoint not found (HTTP 404)")
 
+var errInvalidResponseBody = errors.New("invalid bridge response body")
+
 type Client struct {
 	host     string
 	hostErr  error
@@ -116,9 +118,12 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBridgeResponse+1))
 	if len(body) > maxBridgeResponse {
-		return nil, fmt.Errorf("pulse response exceeds %d bytes", maxBridgeResponse)
+		return nil, fmt.Errorf("pulse %s: %w: exceeds %d bytes", url, errInvalidResponseBody, maxBridgeResponse)
 	}
-	return body, err
+	if err != nil {
+		return nil, fmt.Errorf("pulse %s: %w: %w", url, errInvalidResponseBody, err)
+	}
+	return body, nil
 }
 
 // FetchTelegrams selects an endpoint by its decoded readings. Unknown firmware
@@ -136,7 +141,10 @@ func (c *Client) FetchTelegrams(ctx context.Context) ([][]sml.Reading, error) {
 		url := fmt.Sprintf("http://%s%s?node_id=%d", c.host, ep, c.nodeID)
 		body, err := c.get(ctx, url)
 		if err != nil {
-			if !errors.Is(err, ErrNotFound) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if !errors.Is(err, ErrNotFound) && !errors.Is(err, errInvalidResponseBody) {
 				return nil, err
 			}
 			routeErrors = append(routeErrors, err)

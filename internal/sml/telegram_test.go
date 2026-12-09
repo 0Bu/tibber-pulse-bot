@@ -65,6 +65,37 @@ func TestSignedMeasurementsAndBoundaries(t *testing.T) {
 	}
 }
 
+func TestTruncatedFooterPreservesNextTelegram(t *testing.T) {
+	first := testPowerFrame(t, []byte{0x52, 1}, 1)
+	second := testPowerFrame(t, []byte{0x52, 2}, 1)
+	for missing := 1; missing <= 4; missing++ {
+		payload := append(bytes.Clone(first[:len(first)-missing]), second...)
+		got, err := ParseTelegrams(payload)
+		if err != nil || len(got) != 1 || got[0][0].Value != 2 {
+			t.Errorf("%d missing footer bytes: telegrams %v, error %v", missing, got, err)
+		}
+	}
+}
+
+// A meter's octet string can contain the start sequence as ordinary data.
+// Its escaped wire encoding also occurs when two frames meet at a torn footer.
+func TestStartSequenceInOctetString(t *testing.T) {
+	value := append([]byte{9}, start...)
+	frame := testPowerFrame(t, value, 1)
+	// These meters use a variant transport CRC. Even escape bytes in the
+	// checksum must not hide the start of the next complete frame.
+	copy(frame[len(frame)-2:], []byte{0x1b, 0x1b})
+	got, err := ParseTelegrams(bytes.Repeat(frame, 2))
+	if err != nil || len(got) != 2 {
+		t.Fatalf("telegram count %d, error %v", len(got), err)
+	}
+	for _, readings := range got {
+		if readings[0].Raw != "1b1b1b1b01010101" {
+			t.Errorf("escaped reading: %+v", readings[0])
+		}
+	}
+}
+
 func TestBooleanAndEscapedPayload(t *testing.T) {
 	for _, value := range []byte{0, 1} {
 		result, err := ParseFrames(testPowerFrame(t, []byte{0x42, value}, 1))
@@ -75,6 +106,35 @@ func TestBooleanAndEscapedPayload(t *testing.T) {
 	raw, err := ParseFrames(testPowerFrame(t, []byte{0x05, 0x1b, 0x1b, 0x1b, 0x1b}, 1))
 	if err != nil || len(raw) == 0 || raw[0].Raw != "1b1b1b1b" {
 		t.Fatalf("escaped value: %+v, %v", raw, err)
+	}
+}
+
+func TestDamagedMessageBeforeTruncatedFooter(t *testing.T) {
+	// Both values contain a marker-like sequence. A failed parse must
+	// recover the second frame without treating either value as a frame.
+	octets := append([]byte{9}, start...)
+	first := testPowerFrame(t, octets, 1)
+	second := testPowerFrame(t, octets, 2)
+	pad := int(first[len(first)-3])
+	first[len(first)-8-pad-2] ^= 1 // corrupt the first message's checksum
+	input := append(bytes.Clone(first[:len(first)-4]), second...)
+	frames, err := ParseTelegrams(input)
+	if err != nil || len(frames) != 1 {
+		t.Fatalf("got %d frames, error %v", len(frames), err)
+	}
+	if len(frames[0]) != 5 || frames[0][0].Raw != "1b1b1b1b01010101" || frames[0][1].Raw != frames[0][0].Raw {
+		t.Fatalf("expected both values of the intact frame, got %+v", frames[0])
+	}
+}
+
+func TestIncompleteFrameBeforeBadMessage(t *testing.T) {
+	first := testPowerFrame(t, []byte{0x52, 1}, 1)
+	second := testPowerFrame(t, []byte{0x52, 2}, 1)
+	pad := int(second[len(second)-3])
+	second[len(second)-8-pad-2] ^= 1
+	frames, err := ParseTelegrams(append(bytes.Clone(first[:len(first)-4]), second...))
+	if err == nil || len(frames) != 0 {
+		t.Fatalf("published from incomplete or corrupt frames: %v, error %v", frames, err)
 	}
 }
 
