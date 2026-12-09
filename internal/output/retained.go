@@ -148,34 +148,79 @@ func (m *MQTTSink) collectRetained() {
 	m.replayMu.Unlock()
 }
 
+func (m *MQTTSink) setAwaitingAlias(reason string) {
+	m.awaitingAlias = true
+	if !m.awaitingAliasLogged {
+		m.awaitingAliasLogged = true
+		log.Printf("mqtt discovery paused: %s", reason)
+	}
+}
+
 // A SUBACK grants the subscription; retained messages can follow it. Hold
 // the first raw-identity update briefly for positive evidence, while keeping
 // the subscription after the deadline so slow replay can still reconcile.
 func (m *MQTTSink) recoverDiscoveryIdentity(ctx context.Context, state map[string]any) error {
 	m.collectRetained()
-	recovered := m.restoreIdentity()
+	var recovered bool
 	if !m.replayChecked && m.rawIdentity() {
 		m.replayChecked = true
-		if !recovered && !m.replayDenied && m.initialReplayWait > 0 {
-			timer := time.NewTimer(m.initialReplayWait)
-			defer timer.Stop()
+		if !m.replayDenied && m.initialReplayWait > 0 {
+			settleWait := m.replaySettleWait
+			if settleWait <= 0 {
+				settleWait = min(50*time.Millisecond, m.initialReplayWait)
+			}
+			deadline := time.NewTimer(m.initialReplayWait)
+			defer deadline.Stop()
+			var settle *time.Timer
+			var settleC <-chan time.Time
+			defer func() {
+				if settle != nil {
+					settle.Stop()
+				}
+			}()
+			armSettle := func() {
+				if settle == nil {
+					settle = time.NewTimer(settleWait)
+				} else {
+					if !settle.Stop() {
+						select {
+						case <-settle.C:
+						default:
+						}
+					}
+					settle.Reset(settleWait)
+				}
+				settleC = settle.C
+			}
+			if len(m.history) > 0 {
+				armSettle()
+			}
 		wait:
 			for {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-timer.C:
+				case <-deadline.C:
 					m.collectRetained()
 					recovered = m.restoreIdentity()
 					break wait
-				case <-m.replayWake:
+				case <-settleC:
+					settleC = nil
 					m.collectRetained()
-					if recovered = m.restoreIdentity(); recovered {
+					recovered = m.restoreIdentity()
+					if recovered || m.awaitingAlias {
 						break wait
 					}
+				case <-m.replayWake:
+					m.collectRetained()
+					armSettle()
 				}
 			}
+		} else {
+			recovered = m.restoreIdentity()
 		}
+	} else {
+		recovered = m.restoreIdentity()
 	}
 	if recovered && m.identityUncertain {
 		// Late replay may corroborate a raw ID in this telegram.
@@ -190,11 +235,9 @@ func (m *MQTTSink) recoverDiscoveryIdentity(ctx context.Context, state map[strin
 func (m *MQTTSink) restoreIdentity() bool {
 	m.awaitingAlias = false
 	if !m.rawIdentity() {
+		m.awaitingAliasLogged = false
 		return false
 	}
-	var best retainedEntity
-	bestRank := 0
-	var compatible meterIDs
 	blocked := map[string]bool{}
 	for _, e := range m.history {
 		if e.legacy || e.serial == m.retiredSerial {
@@ -206,21 +249,33 @@ func (m *MQTTSink) restoreIdentity() bool {
 			blocked[e.serial] = true
 			continue
 		}
+		if typed && !matches {
+			// Same literal key in unrelated ID namespaces is insufficient.
+			if e.serial == m.device.MeterSerial || e.serial == m.wireIDs.serverID || e.serial == m.wireIDs.deviceID {
+				blocked[e.serial] = true
+			}
+		}
+	}
+	var best retainedEntity
+	bestRank := 0
+	var compatible meterIDs
+	for _, e := range m.history {
+		if e.legacy || e.serial == m.retiredSerial || blocked[e.serial] {
+			continue
+		}
+		typed := e.meterIDs != (meterIDs{})
+		matches, _ := e.compare(m.wireIDs)
 		if !m.sameBridge(e) && !(m.wireIDs.serverID != "" && m.wireIDs.deviceID != "" && (matches || e.serial == m.wireIDs.serverID || e.serial == m.wireIDs.deviceID)) {
 			continue
 		}
 		if typed && !matches {
-			// Same literal key in unrelated ID namespaces is insufficient.
-			if e.serial == m.device.MeterSerial {
-				blocked[e.serial] = true
-			}
 			continue
 		}
 		if !typed && e.serial != m.wireIDs.deviceID && e.serial != m.wireIDs.serverID {
 			continue
 		}
 		if _, clashes := compatible.compare(e.meterIDs); clashes {
-			m.awaitingAlias = true
+			m.setAwaitingAlias("competing retained discovery histories match observed raw meter ID; waiting for another identifier")
 			return false
 		}
 		compatible.serverID = cmp.Or(compatible.serverID, e.serverID)
@@ -232,28 +287,31 @@ func (m *MQTTSink) restoreIdentity() bool {
 		if e.deviceID != "" {
 			rank += 2
 		}
-		if e.serial == m.wireIDs.serverID {
+		if e.serial == cmp.Or(m.wireIDs.serverID, e.serverID) {
 			rank++
 		}
-		if rank > bestRank {
+		if rank > bestRank || (rank == bestRank && e.serial < best.serial) {
 			best = e
 			bestRank = rank
 		}
 	}
-	if bestRank == 0 || blocked[best.serial] {
+	if bestRank == 0 {
 		if blocked[m.device.MeterSerial] {
 			key := m.wireIDs.besides(m.device.MeterSerial)
 			if key == "" || blocked[key] {
-				m.awaitingAlias = true
+				m.setAwaitingAlias("observed raw meter ID conflicts with another meter's retained discovery config; waiting for another identifier")
 				return false
 			}
+			m.awaitingAliasLogged = false
 			m.device.MeterSerial = key
 			m.meterIDs = m.wireIDs
 			m.updateMeterIDLink()
 			return true
 		}
+		m.awaitingAliasLogged = false
 		return false
 	}
+	m.awaitingAliasLogged = false
 	m.device.MeterSerial = best.serial
 	m.serverID = cmp.Or(m.wireIDs.serverID, compatible.serverID)
 	m.deviceID = cmp.Or(m.wireIDs.deviceID, compatible.deviceID)
@@ -304,9 +362,6 @@ func (m *MQTTSink) clearStaleConfigs(ctx context.Context) error {
 				}
 				continue
 			}
-		case !m.sameBridge(entity):
-			delete(m.pending, topic)
-			continue
 		case m.device.MeterSerial == "":
 			continue
 		case entity.serial == m.device.MeterSerial:
@@ -321,6 +376,9 @@ func (m *MQTTSink) clearStaleConfigs(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			delete(m.pending, topic)
+			continue
+		case !m.sameBridge(entity):
 			delete(m.pending, topic)
 			continue
 		}

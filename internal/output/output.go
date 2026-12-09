@@ -179,22 +179,24 @@ type MQTTSink struct {
 	closed                 bool
 	onlinePending          bool
 	meterIDs
-	wireIDs           meterIDs // observed on the wire, excluding aliases restored from the broker
-	identityUncertain bool
-	retiredSerial     string // last physical meter superseded in this process
-	discoverySerial   string // identity owning readingsDiscovered and diagnosticsDiscovered
-	initialReplayWait time.Duration
-	replayChecked     bool
-	replayDenied      bool
-	replayWake        chan struct{}
-	awaitingAlias     bool
-	replayMu          sync.Mutex
-	retained          map[string]retainedEntity
-	pending           map[string]retainedEntity
-	history           map[string]retainedEntity
-	device            discovery.Device
-	diagnostics       map[string]any
-	legacyEUI         string
+	wireIDs             meterIDs // observed on the wire, excluding aliases restored from the broker
+	identityUncertain   bool
+	retiredSerial       string // last physical meter superseded in this process
+	discoverySerial     string // identity owning readingsDiscovered and diagnosticsDiscovered
+	initialReplayWait   time.Duration
+	replaySettleWait    time.Duration
+	replayChecked       bool
+	replayDenied        bool
+	replayWake          chan struct{}
+	awaitingAlias       bool
+	awaitingAliasLogged bool
+	replayMu            sync.Mutex
+	retained            map[string]retainedEntity
+	pending             map[string]retainedEntity
+	history             map[string]retainedEntity
+	device              discovery.Device
+	diagnostics         map[string]any
+	legacyEUI           string
 }
 
 func NewMQTTSink(host string, port int, clientID, topicPrefix, discoveryPrefix string, readingsExpireAfter, diagnosticsExpireAfter int) (*MQTTSink, error) {
@@ -209,6 +211,7 @@ func NewMQTTSink(host string, port int, clientID, topicPrefix, discoveryPrefix s
 		diagnosticsDiscovered:  map[string]bool{},
 		onlinePending:          true,
 		initialReplayWait:      time.Second,
+		replaySettleWait:       50 * time.Millisecond,
 	}
 	opts := mqtt.NewClientOptions().
 		AddBroker("tcp://"+net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))).
@@ -478,6 +481,8 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context, state map[string]any)
 				return err
 			}
 			delete(m.readingsDiscovered, name)
+			delete(m.pending, topic)
+			delete(m.history, topic)
 		}
 		for name := range m.diagnosticsDiscovered {
 			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Diagnostics[name], old)
@@ -485,6 +490,8 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context, state map[string]any)
 				return err
 			}
 			delete(m.diagnosticsDiscovered, name)
+			delete(m.pending, topic)
+			delete(m.history, topic)
 		}
 		m.discoverySerial = m.device.MeterSerial
 	}

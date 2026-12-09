@@ -701,3 +701,43 @@ func TestFetchTelegramsStopsAtHTTPError(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchMetricsSkipsInvalidHTTPBody(t *testing.T) {
+	valid := `{"node_battery_voltage":3.05}`
+	for _, tc := range []struct {
+		name string
+		send func(http.ResponseWriter)
+	}{
+		{"incomplete", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(valid)+10))
+			_, _ = io.WriteString(w, valid)
+		}},
+		{"oversized", func(w http.ResponseWriter) {
+			_, _ = io.WriteString(w, strings.Repeat("x", maxBridgeResponse+1))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var modernHits, legacyHits atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/node_metrics.json" {
+					modernHits.Add(1)
+					tc.send(w)
+					return
+				}
+				legacyHits.Add(1)
+				_, _ = io.WriteString(w, valid)
+			}))
+			defer s.Close()
+			c := NewClient(s.URL, "test", 1)
+			for range 2 {
+				m, err := c.FetchMetrics(t.Context())
+				if err != nil || m.BatteryVoltage == nil || *m.BatteryVoltage != 3.05 {
+					t.Fatalf("got %+v, error %v", m, err)
+				}
+			}
+			if modernHits.Load() != 1 || legacyHits.Load() != 2 {
+				t.Fatalf("requests modern=%d legacy=%d", modernHits.Load(), legacyHits.Load())
+			}
+		})
+	}
+}

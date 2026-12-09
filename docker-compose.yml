@@ -17,7 +17,7 @@ services:
       - --mqtt-host=${MQTT_HOST:?set MQTT_HOST in .env}
       - --mqtt-port=${MQTT_PORT:-1883}
       - --mqtt-topic=${MQTT_TOPIC:-tibber/pulse}
-      - --mqtt-client-id=${MQTT_CLIENT_ID:-${COMPOSE_PROJECT_NAME}}
+      - --mqtt-client-id=${MQTT_CLIENT_ID:-${COMPOSE_PROJECT_NAME:-tibber-pulse-bot}}
       - --reconnect-delay=100ms
     logging:
       driver: json-file
