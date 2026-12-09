@@ -21,9 +21,9 @@ def container(docs):
     return docs["Deployment"]["spec"]["template"]["spec"]["containers"][0]
 
 
-def check_managed(docs, data):
+def check_managed(docs, data, name="on"):
     password, marker = [env["valueFrom"]["secretKeyRef"] for env in container(docs)["env"]]
-    assert password == {"name": "on", "key": "TIBBER_PULSE_PASSWORD"}
+    assert password == {"name": name, "key": "TIBBER_PULSE_PASSWORD"}
     assert marker["name"] == password["name"] and data[marker["key"]] == "ready"
     assert marker["key"] != password["key"]
     return marker["key"]
@@ -61,6 +61,16 @@ def main():
         assert spec["encryptedData"] == {"TIBBER_PULSE_PASSWORD": ciphertext}
         sealed_markers.append(check_managed(docs, spec["template"]["data"]))
     assert len(set(sealed_markers)) == 2
+
+    # Strict sealing uses the rendered Secret name, including Helm's truncation.
+    for override, name in [("", "meter"), ("meter-east", "meter-east"),
+                           ("m" * 62 + "-east", "m" * 62)]:
+        docs = render(release="meter", namespace="energy", fullnameOverride=override,
+                      **{"pulse.sealedSecret.encryptedPassword": "ciphertext"})
+        sealed = docs["SealedSecret"]
+        assert sealed["metadata"]["name"] == name
+        assert sealed["spec"]["template"]["metadata"]["name"] == name
+        check_managed(docs, sealed["spec"]["template"]["data"], name=name)
 
     docs = render(**{"pulse.existingSecret": "off", "pulse.passwordRevision": "2",
                      "mqtt.topic": "home: meter", "mqtt.clientID": "override"})

@@ -41,28 +41,42 @@ the encrypted password is checked into git, the in-cluster
 [bitnami/sealed-secrets](https://github.com/bitnami-labs/sealed-secrets)
 controller decrypts it into a normal `Secret` at apply-time.
 
-Encrypt the password with `kubeseal --raw` (one value, no Secret wrapper):
+With the default strict scope, `kubeseal --raw` binds the ciphertext to the
+SealedSecret's final `metadata.name` and the namespace where it will be
+installed. The chart takes `fullnameOverride` if set, otherwise the Helm
+release name. It truncates that value to 63 characters and removes one
+trailing hyphen. The generated Secret and the Deployment's `secretKeyRef`
+use the same name.
+
+This Bash example installs the release in `default`. To name its Secret
+`meter-east`, set `FULLNAME_OVERRIDE=meter-east` before computing
+`SECRET_NAME`. Supply the bridge password in `TIBBER_PULSE_PASSWORD`.
 
 ```bash
 RELEASE=tibber-pulse-bot
 NAMESPACE=default
+FULLNAME_OVERRIDE=''  # Use the release name by default.
+SECRET_NAME=${FULLNAME_OVERRIDE:-$RELEASE}
+SECRET_NAME=${SECRET_NAME:0:63}
+SECRET_NAME=${SECRET_NAME%-}
 
-CIPHER=$(echo -n 'XXXX-XXXX' | kubeseal --raw \
-  --name "$RELEASE" \
-  --namespace "$NAMESPACE" \
+CIPHER=$(printf '%s' "${TIBBER_PULSE_PASSWORD:?set the bridge password}" | kubeseal --raw \
+  --scope strict --name "$SECRET_NAME" --namespace "$NAMESPACE" \
   --controller-namespace kube-system)
 
 helm install "$RELEASE" ./chart \
   --namespace "$NAMESPACE" \
+  --set-string fullnameOverride="$FULLNAME_OVERRIDE" \
   --set pulse.host=192.168.107.118 \
-  --set pulse.sealedSecret.encryptedPassword="$CIPHER" \
+  --set-string pulse.sealedSecret.encryptedPassword="$CIPHER" \
   --set mqtt.host=mosquitto.default.svc.cluster.local
 ```
 
-For an ArgoCD/GitOps workflow, paste the same `$CIPHER` value into
-`values.yaml` under `pulse.sealedSecret.encryptedPassword:` and commit it —
-the ciphertext is bound to `name=<release>` + `namespace=<ns>` and useless
-to anyone without the controller's private key.
+For GitOps, store the ciphertext in `pulse.sealedSecret.encryptedPassword`
+and use the same release settings and destination namespace when syncing.
+Re-seal a strict ciphertext whenever the effective name or destination
+namespace changes. `--controller-namespace` identifies where the controller
+runs and can differ from the Secret's namespace.
 
 If you encrypted with `kubeseal --scope namespace-wide` or `cluster-wide`,
 also set `pulse.sealedSecret.scope` to match.
@@ -151,7 +165,7 @@ Top-level keys in `values.yaml`:
 | `nodeSelector` | `{}` | Pod node selector |
 | `tolerations` | `[]` | Pod tolerations |
 | `affinity` | `{}` | Pod affinity rules |
-| `fullnameOverride` | `""` | Override the generated resource name |
+| `fullnameOverride` | `""` | Override the release name for chart-managed resources, including the Secret name used for strict sealing |
 
 The chart fails the install if `pulse.host` or `mqtt.host` is empty, so
 typos surface during `helm install`/`helm upgrade` rather than at runtime.

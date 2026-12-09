@@ -46,6 +46,9 @@ jobs:
       - name: policy selftest
         run: scripts/selftest-policy.sh
 
+      - name: verify Compose project isolation
+        run: scripts/test-compose.sh
+
   helm:
     runs-on: ubuntu-latest
     steps:
