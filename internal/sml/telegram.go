@@ -59,6 +59,13 @@ func transportBody(data []byte) (body, remaining []byte, err error) {
 		data = data[i+8:]
 		switch {
 		case marker[4] == 0x1a:
+			// A short footer can borrow the next start's bytes for its pad
+			// count or checksum. Leave that whole start for the next scan.
+			for offset := 5; offset < len(marker); offset++ {
+				if bytes.HasPrefix(suffix[offset:], start) {
+					return nil, suffix[offset:], io.ErrUnexpectedEOF
+				}
+			}
 			pad := int(marker[5])
 			if pad > 3 || pad > len(body) {
 				return nil, data, errors.New("invalid SML frame padding")
@@ -172,47 +179,80 @@ func (f field) integer() (int64, error) {
 func fileReadings(body []byte) ([]Reading, error) {
 	d := decoder{data: body}
 	var readings []Reading
+	// Only scanning forward for a marker is not enough: a malformed message
+	// can consume bytes beyond it before failing. Limit such repeated decoding
+	// to one extra pass over the size of the file.
+	replayBudget := len(body)
+	var beforeError []Reading
+	var firstErr error
 	for len(d.data) > 0 {
 		wire := d.data
-		d.fieldsLeft = maxMessageFields
-		msg, err := d.field(0)
-		if err != nil {
-			return readings, err
-		}
-		if msg.kind == endOfMessage {
+		entries, err := d.messageReadings(wire)
+		if err == nil {
+			readings = append(readings, entries...)
 			continue
 		}
-		if msg.kind != gosml.TYPELIST || len(msg.children) != 6 {
-			return readings, errors.New("invalid SML message")
+
+		// Four surviving footer escapes followed by a new start look like
+		// escaped data on the wire. Look inside a failed message, but never
+		// split a valid message at a start sequence in an octet string.
+		next := bytes.Index(wire, start)
+		if next == 0 {
+			// At a message boundary this is an actual start. The preceding
+			// frame was incomplete even if the following one also fails.
+			firstErr, beforeError = io.ErrUnexpectedEOF, nil
+		} else if firstErr == nil {
+			firstErr, beforeError = err, readings
 		}
-		crc := msg.children[4]
-		end := len(wire) - len(d.data)
-		// A leading zero in the 16-bit checksum can be omitted on the wire.
-		crcStart := end - len(crc.data) - 2
-		if crcStart < 0 || crc.kind != gosml.TYPEUNSIGNED || len(crc.data) < 1 || len(crc.data) > 2 || msg.children[5].kind != endOfMessage || wire[crcStart] != 0x61+byte(len(crc.data)) {
-			return readings, errors.New("invalid SML message trailer")
+		if next < 0 {
+			return beforeError, firstErr
 		}
-		checksum, _ := crc.integer()
-		if gosml.Crc16Calculate(wire[:crcStart], crcStart) != uint16(checksum) {
-			return readings, errors.New("SML message checksum mismatch")
+		restart := wire[next+len(start):]
+		replayBudget -= max(0, len(restart)-len(d.data))
+		if replayBudget < 0 {
+			return beforeError, firstErr
 		}
-		messageBody := msg.children[3]
-		if messageBody.kind != gosml.TYPELIST || len(messageBody.children) != 2 {
-			return readings, errors.New("invalid SML message body")
-		}
-		tag, err := messageBody.children[0].integer()
-		if err != nil {
-			return readings, err
-		}
-		if tag == gosml.MESSAGEGETLISTRESPONSE {
-			entries, err := responseReadings(messageBody.children[1])
-			if err != nil {
-				return readings, err
-			}
-			readings = append(readings, entries...)
-		}
+		readings = nil
+		d.data = restart
 	}
 	return readings, nil
+}
+
+func (d *decoder) messageReadings(wire []byte) ([]Reading, error) {
+	d.fieldsLeft = maxMessageFields
+	msg, err := d.field(0)
+	if err != nil {
+		return nil, err
+	}
+	if msg.kind == endOfMessage {
+		return nil, nil
+	}
+	if msg.kind != gosml.TYPELIST || len(msg.children) != 6 {
+		return nil, errors.New("invalid SML message")
+	}
+	crc := msg.children[4]
+	end := len(wire) - len(d.data)
+	// A leading zero in the 16-bit checksum can be omitted on the wire.
+	crcStart := end - len(crc.data) - 2
+	if crcStart < 0 || crc.kind != gosml.TYPEUNSIGNED || len(crc.data) < 1 || len(crc.data) > 2 || msg.children[5].kind != endOfMessage || wire[crcStart] != 0x61+byte(len(crc.data)) {
+		return nil, errors.New("invalid SML message trailer")
+	}
+	checksum, _ := crc.integer()
+	if gosml.Crc16Calculate(wire[:crcStart], crcStart) != uint16(checksum) {
+		return nil, errors.New("SML message checksum mismatch")
+	}
+	messageBody := msg.children[3]
+	if messageBody.kind != gosml.TYPELIST || len(messageBody.children) != 2 {
+		return nil, errors.New("invalid SML message body")
+	}
+	tag, err := messageBody.children[0].integer()
+	if err != nil {
+		return nil, err
+	}
+	if tag == gosml.MESSAGEGETLISTRESPONSE {
+		return responseReadings(messageBody.children[1])
+	}
+	return nil, nil
 }
 
 func responseReadings(response field) ([]Reading, error) {
