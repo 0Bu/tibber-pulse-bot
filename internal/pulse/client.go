@@ -19,6 +19,13 @@ import (
 // ErrNotFound indicates the requested bridge endpoint was not found (HTTP 404).
 var ErrNotFound = errors.New("pulse: endpoint not found (HTTP 404)")
 
+// ErrUnauthorized indicates that the bridge refused an authenticated request.
+var ErrUnauthorized = errors.New("bridge access denied")
+
+func bridgeAccessError(url string, status int) error {
+	return fmt.Errorf("pulse %s: HTTP %d %s: %w", url, status, http.StatusText(status), ErrUnauthorized)
+}
+
 var errInvalidResponseBody = errors.New("invalid bridge response body")
 
 type Client struct {
@@ -109,7 +116,7 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, ErrUnauthorized
+			return nil, bridgeAccessError(url, resp.StatusCode)
 		}
 		if resp.StatusCode == http.StatusNotFound {
 			return nil, fmt.Errorf("pulse %s: %w", url, ErrNotFound)
@@ -144,10 +151,10 @@ func (c *Client) FetchTelegrams(ctx context.Context) ([][]sml.Reading, error) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if !errors.Is(err, ErrNotFound) && !errors.Is(err, errInvalidResponseBody) {
-				return nil, err
-			}
 			routeErrors = append(routeErrors, err)
+			if !errors.Is(err, ErrNotFound) && !errors.Is(err, errInvalidResponseBody) {
+				return nil, errors.Join(routeErrors...)
+			}
 			continue
 		}
 

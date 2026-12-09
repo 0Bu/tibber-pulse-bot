@@ -531,12 +531,12 @@ func TestHTTPResponseLimit(t *testing.T) {
 
 func TestMetricsPresence(t *testing.T) {
 	for _, input := range []string{`{}`, `null`, `{"node":{"temperature":"n/a"}}`, `{"hub":{"meter_corrupt_reading_count_received_delta":5}}`} {
-		if _, err := parseMetrics([]byte(input)); err == nil {
+		if _, err := parseMetrics([]byte(input), 1); err == nil {
 			t.Errorf("accepted %s", input)
 		}
 	}
 	for _, body := range []string{`{"battery_voltage":0}`, `{"node":{"battery_voltage":0},"hub":{"meter_corrupt_reading_count_received_delta":3}}`} {
-		m, err := parseMetrics([]byte(body))
+		m, err := parseMetrics([]byte(body), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -695,8 +695,8 @@ func TestFetchTelegramsStopsAtHTTPError(t *testing.T) {
 			if err == nil || requests.Load() != 1 {
 				t.Fatalf("got error %v and %d requests", err, requests.Load())
 			}
-			if status != http.StatusInternalServerError && !errors.Is(err, ErrUnauthorized) {
-				t.Fatalf("got %v, want authentication error", err)
+			if status != http.StatusInternalServerError {
+				checkAccessError(t, err, status)
 			}
 		})
 	}
@@ -737,6 +737,74 @@ func TestFetchMetricsSkipsInvalidHTTPBody(t *testing.T) {
 			}
 			if modernHits.Load() != 1 || legacyHits.Load() != 2 {
 				t.Fatalf("requests modern=%d legacy=%d", modernHits.Load(), legacyHits.Load())
+			}
+		})
+	}
+}
+
+func checkAccessError(t *testing.T, err error, status int) {
+	t.Helper()
+	want := "HTTP " + strconv.Itoa(status) + " " + http.StatusText(status)
+	if !errors.Is(err, ErrUnauthorized) || !IsPermanent(err) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("got %v, want permanent access error with %q", err, want)
+	}
+}
+
+func TestFetchMetricsSkipsWrongNode(t *testing.T) {
+	for _, wrong := range []string{
+		`{"node":{"node_id":1,"temperature":35.5}}`,
+		`{"node_status":{"node_id":1,"node_temperature":35.5}}`,
+		`{"node_id":1,"node_temperature":35.5}`,
+		`{"node_id":1,"node":{"node_id":2,"temperature":35.5}}`,
+	} {
+		var modern, legacy atomic.Int32
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("node_id") != "2" {
+				t.Errorf("wrong query %v", r.URL)
+			}
+			if r.URL.Path == "/node_metrics.json" {
+				modern.Add(1)
+				_, _ = io.WriteString(w, wrong)
+				return
+			}
+			legacy.Add(1)
+			_, _ = io.WriteString(w, `{"node_status":{"node_id":2,"temperature":20.5}}`)
+		}))
+		t.Cleanup(s.Close)
+		c := NewClient(s.URL, "test", 2)
+		for range 2 {
+			m, err := c.FetchMetrics(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkMeasurement(t, m.Temperature, 20.5)
+		}
+		if modern.Load() != 1 || legacy.Load() != 2 {
+			t.Fatalf("response %s: modern=%d legacy=%d", wrong, modern.Load(), legacy.Load())
+		}
+	}
+}
+
+func TestFetchMetricsReportsBothFailures(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/node_metrics.json" {
+					w.Header().Set("Content-Length", "128")
+					_, _ = io.WriteString(w, `{"node":`)
+					return
+				}
+				w.WriteHeader(status)
+			}))
+			defer s.Close()
+			_, err := NewClient(s.URL, "test", 1).FetchMetrics(t.Context())
+			if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "/node_metrics.json") || !strings.Contains(err.Error(), "/metrics.json") {
+				t.Fatalf("expected both endpoint errors, got %v", err)
+			}
+			if status == http.StatusForbidden {
+				checkAccessError(t, err, status)
+			} else if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("missing 404 cause in %v", err)
 			}
 		})
 	}

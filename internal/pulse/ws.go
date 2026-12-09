@@ -27,9 +27,6 @@ var ErrIdleTimeout = errors.New("ws: idle timeout")
 // handshake, meaning its firmware does not support WebSocket push mode.
 var ErrFirmwareNoWS = errors.New("ws: bridge firmware too old for /ws push (HTTP 404) — use --mode poll")
 
-// ErrUnauthorized indicates HTTP 401 authentication failure against the bridge.
-var ErrUnauthorized = errors.New("bridge authentication failed (HTTP 401) — check --pulse-password")
-
 // IsPermanent reports whether err is an unrecoverable configuration/firmware error
 // where retrying will not succeed.
 func IsPermanent(err error) bool {
@@ -74,7 +71,7 @@ func (c *Client) StreamFrames(ctx context.Context, idleTimeout time.Duration, on
 			case http.StatusNotFound:
 				return ErrFirmwareNoWS
 			case http.StatusUnauthorized, http.StatusForbidden:
-				return ErrUnauthorized
+				return bridgeAccessError(url, resp.StatusCode)
 			}
 		}
 		return fmt.Errorf("ws dial: %w", err)

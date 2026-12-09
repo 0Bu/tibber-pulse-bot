@@ -13,7 +13,8 @@ curl() {
     *" -w "*) echo 200 ;;
     *"/status.json"*) echo '{"wifi_status":{"rssi":-60}}' ;;
     *"/nodes.json"*) echo '{"node_id":1,"available":true}' ;;
-    *"/node_metrics.json"*) echo '{"node":{"temperature":22}}' ;;
+    *"/node_metrics.json"*) echo '{"node":{"node_id":2,"temperature":35}}' ;;
+    *"/metrics.json"*) echo '{"node_status":{"temperature":22}}' ;;
     *"/node_data.json"*) : ;;
     *) return 1 ;;
   esac
@@ -69,6 +70,7 @@ check() {
     echo "strict=$strict stdout=$stdout_transport mqtt=$mqtt_transport: expected $want, got $result" >&2
     exit 1
   fi
+  grep -Fq 'Metrics:  {"temperature":22}' "$tmp/log"
 }
 
 check 1 push push 0
