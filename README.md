@@ -115,7 +115,11 @@ docker run --rm \
   --mqtt-host 192.168.1.27
 ```
 
-Or build from source:
+For historical verification of version 1.0.48, the published image records
+commit `0f0a6c729d28` and the Git tag resolves to `b413a09a147c`.
+Both commits contain the same Git tree, `c3925c98fd8f`. [Image source commit](https://github.com/0Bu/tibber-pulse-bot/commit/0f0a6c729d285d1b3e584171e460485470298d73) · [Tagged commit](https://github.com/0Bu/tibber-pulse-bot/commit/b413a09a147c5ad61a0f71c66279b8af100de54e)
+
+To build and run a local image from source:
 
 ```bash
 docker build -t tibber-pulse-bot .
@@ -302,7 +306,9 @@ link, or WiFi problem:
 | `corrupt_readings` | Corrupt telegram counter |
 
 If one endpoint fails, the bot publishes the fields available from the
-others. A missing diagnostic field represents an unknown value. Zero and
+others. If a metrics response identifies a different node, the bot tries
+the other metrics endpoint. Older firmware may omit the node ID.
+A missing diagnostic field represents an unknown value. Zero and
 false are valid measurements. The corrupt-reading counter requires a
 cumulative firmware counter.
 
@@ -356,8 +362,12 @@ For automatic cleanup of older discovery configurations, grant the bot
 `SUBSCRIBE` on `<ha-discovery-prefix>/+/+/config` and permission to remove
 its own retained configurations. The bot also uses those configs to recover
 the existing Home Assistant identity of a meter with separate raw server and
-device IDs. At startup it waits up to one second for matching retained
-evidence before choosing a fallback ID and continues checking late arrivals.
+device IDs. On the first raw ID after startup, it collects retained configs
+for one second. If a previous config and the first telegram identify the meter
+by different kinds of ID, the bot keeps the config and waits for a comparable
+identifier. A conflicting config that arrives after the startup window can
+change the attribution of future readings. An earlier reading may already
+have reached the other meter's entity.
 If the broker denies read access, a restart can give such a meter a new HA
 entity, and retired meter or legacy Bridge configs need manual removal.
 When upgrading and replacing a meter together, clear the retired

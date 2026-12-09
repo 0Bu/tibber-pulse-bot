@@ -63,10 +63,18 @@ def main():
     assert len(set(sealed_markers)) == 2
 
     # Strict sealing uses the rendered Secret name, including Helm's truncation.
-    for override, name in [("", "meter"), ("meter-east", "meter-east"),
-                           ("m" * 62 + "-east", "m" * 62)]:
+    for override, name in [
+        ("", "meter"),
+        ("meter-east", "meter-east"),
+        ("meter.east-1", "meter.east-1"),
+        ("m" * 62 + "-east", "m" * 62),
+        ("a." + "x" * 59 + "--z", "a." + "x" * 59),
+        ("a." + "x" * 60 + ".z", "a." + "x" * 60),
+        ("x" * 60 + ".--east", "x" * 60),
+    ]:
         docs = render(release="meter", namespace="energy", fullnameOverride=override,
                       **{"pulse.sealedSecret.encryptedPassword": "ciphertext"})
+        assert docs["Deployment"]["metadata"]["name"] == name
         sealed = docs["SealedSecret"]
         assert sealed["metadata"]["name"] == name
         assert sealed["spec"]["template"]["metadata"]["name"] == name

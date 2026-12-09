@@ -22,6 +22,7 @@ type Metrics struct {
 // Firmware uses both prefixed and unprefixed names for the node measurements.
 type wireMetrics struct {
 	Metrics
+	NodeID  *int     `json:"node_id"`
 	Voltage *float64 `json:"battery_voltage"`
 	Temp    *float64 `json:"temperature"`
 	RSSI    *float64 `json:"avg_rssi"`
@@ -42,10 +43,17 @@ type counterSection struct {
 	Count *int `json:"meter_corrupt_reading_count_recv"`
 }
 
-func parseMetrics(body []byte) (Metrics, error) {
+func parseMetrics(body []byte, nodeID int) (Metrics, error) {
 	var env metricsEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
 		return Metrics{}, fmt.Errorf("metrics decode: %w", err)
+	}
+	// Accept older replies without node_id; a conflicting ID would assign
+	// this node's measurements to the meter selected by the operator.
+	for _, section := range []*wireMetrics{&env.wireMetrics, env.Node, env.NodeStatus} {
+		if section != nil && section.NodeID != nil && *section.NodeID != nodeID {
+			return Metrics{}, fmt.Errorf("metrics for node %d, requested node %d", *section.NodeID, nodeID)
+		}
 	}
 	node := cmp.Or(env.Node, env.NodeStatus, &env.wireMetrics)
 	m := Metrics{
@@ -69,23 +77,14 @@ func parseMetrics(body []byte) (Metrics, error) {
 // FetchMetrics polls /node_metrics.json?node_id=N (modern) or /metrics.json?node_id=N (legacy).
 // Returns a flattened struct. Fields not present in either section are nil.
 func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
+	candidates := [2]string{"/node_metrics.json", "/metrics.json"}
 	c.mu.Lock()
-	cached := c.metricsEndpoint
+	if c.metricsEndpoint == candidates[1] {
+		candidates[0], candidates[1] = candidates[1], candidates[0]
+	}
 	c.mu.Unlock()
 
-	var candidates []string
-	if cached != "" {
-		candidates = append(candidates, cached)
-		if cached == "/node_metrics.json" {
-			candidates = append(candidates, "/metrics.json")
-		} else {
-			candidates = append(candidates, "/node_metrics.json")
-		}
-	} else {
-		candidates = []string{"/node_metrics.json", "/metrics.json"}
-	}
-
-	var lastErr, decodeErr error
+	var routeErrors []error
 	for _, ep := range candidates {
 		url := fmt.Sprintf("http://%s%s?node_id=%d", c.host, ep, c.nodeID)
 		body, err := c.get(ctx, url)
@@ -93,16 +92,16 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 			if ctx.Err() != nil {
 				return Metrics{}, ctx.Err()
 			}
-			lastErr = err
+			routeErrors = append(routeErrors, err)
 			if errors.Is(err, ErrNotFound) || errors.Is(err, errInvalidResponseBody) {
 				continue
 			}
-			return Metrics{}, err
+			return Metrics{}, errors.Join(routeErrors...)
 		}
 
-		m, err := parseMetrics(body)
+		m, err := parseMetrics(body, c.nodeID)
 		if err != nil {
-			decodeErr = fmt.Errorf("%s: %w", ep, err)
+			routeErrors = append(routeErrors, fmt.Errorf("%s: %w", ep, err))
 			continue
 		}
 
@@ -112,8 +111,5 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 
 		return m, nil
 	}
-	if decodeErr != nil {
-		return Metrics{}, decodeErr
-	}
-	return Metrics{}, lastErr
+	return Metrics{}, errors.Join(routeErrors...)
 }

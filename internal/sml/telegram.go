@@ -2,6 +2,7 @@ package sml
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -19,21 +20,31 @@ var (
 // not discard complete frames before or after it.
 func ParseTelegrams(payload []byte) ([][]Reading, error) {
 	var telegrams [][]Reading
+	var pending []Reading
 	var firstErr error
 	for {
 		i := bytes.Index(payload, start)
 		if i < 0 {
 			break
 		}
-		var body []byte
-		var err error
-		body, payload, err = transportBody(payload[i+len(start):])
-		if err == nil {
-			var readings []Reading
-			readings, err = fileReadings(body)
-			if len(readings) > 0 {
-				telegrams = append(telegrams, readings)
-			}
+		body, rest, err := transportBody(payload[i:])
+		payload = rest
+		overlap := err == errOverlappingFooter
+		var readings []Reading
+		var recovered bool
+		if err == nil || overlap {
+			readings, recovered, err = fileReadings(body)
+		}
+		// If the overlapping successor fails, keep the CRC-confirmed frame.
+		// Readings recovered from a later start are independent of that frame.
+		if len(pending) > 0 && (len(readings) == 0 || recovered) {
+			telegrams = append(telegrams, pending)
+		}
+		pending = nil
+		if overlap {
+			pending = readings
+		} else if len(readings) > 0 {
+			telegrams = append(telegrams, readings)
 		}
 		if err != nil && firstErr == nil {
 			firstErr = err
@@ -45,9 +56,12 @@ func ParseTelegrams(payload []byte) ([][]Reading, error) {
 	return nil, firstErr
 }
 
+var errOverlappingFooter = errors.New("SML checksum overlaps next start")
+
 // transportBody consumes one escaped file and its footer. Some meters use a
 // different transport CRC. Individual message CRCs are checked in fileReadings.
-func transportBody(data []byte) (body, remaining []byte, err error) {
+func transportBody(wire []byte) (body, remaining []byte, err error) {
+	data := wire[len(start):] // caller matched the full start sequence
 	for {
 		i := bytes.Index(data, escape)
 		if i < 0 || len(data)-i < 8 {
@@ -61,13 +75,18 @@ func transportBody(data []byte) (body, remaining []byte, err error) {
 		case marker[4] == 0x1a:
 			// A short footer can borrow the next start's bytes for its pad
 			// count or checksum. Leave that whole start for the next scan.
+			pad := int(marker[5])
+			validPad := pad <= 3 && pad <= len(body)
 			for offset := 5; offset < len(marker); offset++ {
 				if bytes.HasPrefix(suffix[offset:], start) {
+					crcEnd := len(wire) - len(suffix) + 6
+					if validPad && gosml.Crc16Calculate(wire[:crcEnd], crcEnd) == binary.BigEndian.Uint16(marker[6:]) {
+						return body[:len(body)-pad], suffix[offset:], errOverlappingFooter
+					}
 					return nil, suffix[offset:], io.ErrUnexpectedEOF
 				}
 			}
-			pad := int(marker[5])
-			if pad > 3 || pad > len(body) {
+			if !validPad {
 				return nil, data, errors.New("invalid SML frame padding")
 			}
 			return body[:len(body)-pad], data, nil
@@ -176,7 +195,9 @@ func (f field) integer() (int64, error) {
 	return n, nil
 }
 
-func fileReadings(body []byte) ([]Reading, error) {
+// fileReadings also reports whether it found the readings at a later frame start.
+func fileReadings(body []byte) ([]Reading, bool, error) {
+	var recovered bool
 	d := decoder{data: body}
 	var readings []Reading
 	// Only scanning forward for a marker is not enough: a malformed message
@@ -205,17 +226,18 @@ func fileReadings(body []byte) ([]Reading, error) {
 			firstErr, beforeError = err, readings
 		}
 		if next < 0 {
-			return beforeError, firstErr
+			return beforeError, false, firstErr
 		}
 		restart := wire[next+len(start):]
 		replayBudget -= max(0, len(restart)-len(d.data))
 		if replayBudget < 0 {
-			return beforeError, firstErr
+			return beforeError, false, firstErr
 		}
 		readings = nil
 		d.data = restart
+		recovered = true
 	}
-	return readings, nil
+	return readings, recovered, nil
 }
 
 func (d *decoder) messageReadings(wire []byte) ([]Reading, error) {

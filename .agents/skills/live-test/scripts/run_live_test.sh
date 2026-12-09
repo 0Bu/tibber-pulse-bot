@@ -64,8 +64,9 @@ NODE=$(jq -ce --argjson id "$NODE_ID" '
 METRICS=""
 for endpoint in node_metrics.json metrics.json; do
   if data=$(bridge_curl -fsS "http://${BRIDGE_IP}/${endpoint}?node_id=${NODE_ID}") &&
-     METRICS=$(jq -ce '
-       . as $env | (.node // .node_status // .) |
+     METRICS=$(jq -ce --argjson id "$NODE_ID" '
+       select(all(.node_id, .node.node_id, .node_status.node_id; . == null or . == $id))
+       | . as $env | (.node // .node_status // .) |
        {battery_voltage: (.battery_voltage // .node_battery_voltage),
         temperature: (.temperature // .node_temperature),
         rssi: (.avg_rssi // .node_avg_rssi),

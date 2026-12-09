@@ -77,6 +77,51 @@ func TestTruncatedFooterPreservesNextTelegram(t *testing.T) {
 	}
 }
 
+func TestValidChecksumOverlappingNextStart(t *testing.T) {
+	// This real CRC ends in an escape byte, as on the ISKRA MT691.
+	first := testPowerFrame(t, []byte{0x52, 0xd2}, 1)
+	if first[len(first)-1] != 0x1b {
+		t.Fatalf("fixture transport CRC %x must end in 1b", first[len(first)-2:])
+	}
+	second := testPowerFrame(t, []byte{0x52, 2}, 1)
+	third := testPowerFrame(t, []byte{0x52, 3}, 1)
+	another := testPowerFrame(t, []byte{0x63, 0, 0x7f}, 1)
+	if another[len(another)-1] != 0x1b {
+		t.Fatal("second overlapping checksum fixture must end in 1b")
+	}
+	// A good list response followed by a malformed message still provides
+	// readings, just as it would outside an overlap.
+	partial := append(bytes.Clone(second[:len(second)-8]), 0x61, 0, 0, 0)
+	partial = append(partial, second[len(second)-8:]...)
+	binary.BigEndian.PutUint16(partial[len(partial)-2:], gosml.Crc16Calculate(partial, len(partial)-2))
+	shortStart := second[1:12]
+	for _, test := range []struct {
+		name  string
+		parts [][]byte
+		want  []float64
+	}{
+		{"complete first before partial second", [][]byte{first, shortStart}, []float64{-46}},
+		{"recover subsequent full frame", [][]byte{first, shortStart, third}, []float64{-46, 3}},
+		{"torn first before complete second", [][]byte{first[:len(first)-1], second}, []float64{2}},
+		{"successive checksum overlaps", [][]byte{first[:len(first)-1], another, shortStart}, []float64{127}},
+		{"later frame recovered from inside torn successor", [][]byte{first, second[1 : len(second)-4], third}, []float64{-46, 3}},
+		{"usable message before a malformed message in successor", [][]byte{first[:len(first)-1], partial}, []float64{2}},
+		{"two full frames", [][]byte{first, second}, []float64{-46, 2}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			frames, err := ParseTelegrams(bytes.Join(test.parts, nil))
+			if err != nil || len(frames) != len(test.want) {
+				t.Fatalf("got %d frames, want %d, error %v", len(frames), len(test.want), err)
+			}
+			for i, want := range test.want {
+				if frames[i][0].Value != want {
+					t.Errorf("frame %d power %v, want %v", i, frames[i][0].Value, want)
+				}
+			}
+		})
+	}
+}
+
 // A meter's octet string can contain the start sequence as ordinary data.
 // Its escaped wire encoding also occurs when two frames meet at a torn footer.
 func TestStartSequenceInOctetString(t *testing.T) {

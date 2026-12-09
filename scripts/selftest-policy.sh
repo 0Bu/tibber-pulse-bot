@@ -436,6 +436,36 @@ expect 0 "second page of commits was read" grep -q 'commits?per_page=100&page=2$
 printf '[]' > "$t/api-files-second"
 expect 2 "missing second page of files blocks a merge" api_merge
 
+# The release decision covers the push range, not just HEAD's last commit.
+input_repo="$t/release-inputs"
+fixture_init "$input_repo"
+inputs_are() {
+  local result
+  result=$(cd "$input_repo" && "$REPO_ROOT/scripts/release-inputs-changed.sh" "$1" "$2") && [[ "$result" = "$3" ]]
+}
+mkdir -p "$input_repo"/{chart,cmd/sml-inspect,internal/sml,.github/workflows}
+for file in README.md chart/values.yaml docker-compose.yml .github/workflows/test.yml cmd/sml-inspect/main.go internal/sml/parse_test.go; do
+  echo fixture > "$input_repo/$file"
+done
+fixture_commit "$input_repo" "docs, pins, tests, and inspection CLI"
+expect 0 "docs, pins, tests and inspection CLI do not release" inputs_are HEAD^ HEAD false
+echo fixture > "$input_repo/internal/sml/parse.go"
+fixture_commit "$input_repo" "image code"
+echo more >> "$input_repo/README.md"
+fixture_commit "$input_repo" "documentation"
+expect 0 "multi-commit push ending with documentation still releases code" inputs_are HEAD~2 HEAD true
+expect 0 "separate docs push after code has no release" inputs_are HEAD^ HEAD false
+expect 0 "new main branch checks its initial tree" inputs_are 0000000000000000000000000000000000000000 HEAD true
+git -C "$input_repo" mv internal/sml/parse.go cmd/sml-inspect/parse.go
+fixture_commit "$input_repo" "move code out of the image"
+expect 0 "removing an image input triggers release" inputs_are HEAD^ HEAD true
+for file in go.mod go.sum Dockerfile .dockerignore; do
+  echo fixture > "$input_repo/$file"
+  fixture_commit "$input_repo" "update build input"
+  expect 0 "$file triggers a release" inputs_are HEAD^ HEAD true
+done
+expect 128 "unknown push base cannot authorize a tag" bash -c 'cd "$1" && "$2" "$3" HEAD' _ "$input_repo" "$REPO_ROOT/scripts/release-inputs-changed.sh" "$H"
+
 # A retry can recover a tag whose dispatch failed, even after a later release.
 # An older *untagged* commit must never receive the next version number.
 release_repo="$t/release"

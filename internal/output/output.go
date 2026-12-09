@@ -184,10 +184,8 @@ type MQTTSink struct {
 	retiredSerial       string // last physical meter superseded in this process
 	discoverySerial     string // identity owning readingsDiscovered and diagnosticsDiscovered
 	initialReplayWait   time.Duration
-	replaySettleWait    time.Duration
 	replayChecked       bool
 	replayDenied        bool
-	replayWake          chan struct{}
 	awaitingAlias       bool
 	awaitingAliasLogged bool
 	replayMu            sync.Mutex
@@ -211,7 +209,6 @@ func NewMQTTSink(host string, port int, clientID, topicPrefix, discoveryPrefix s
 		diagnosticsDiscovered:  map[string]bool{},
 		onlinePending:          true,
 		initialReplayWait:      time.Second,
-		replaySettleWait:       50 * time.Millisecond,
 	}
 	opts := mqtt.NewClientOptions().
 		AddBroker("tcp://"+net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))).
@@ -388,6 +385,14 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 	current := meterIDs{server, device}
 	matches, changes := current.compare(m.meterIDs)
 	replacement := changes && !matches
+	if serial == "" && m.awaitingAlias && !matches && !changes {
+		// Reconsider this telegram on its own. It may now match a retained
+		// owner, but two single IDs in separate telegrams cannot prove a pair.
+		m.meterIDs, m.wireIDs = meterIDs{}, meterIDs{}
+		serial = cmp.Or(server, device)
+		m.device.MeterSerial = serial
+		m.device.Manufacturer = ""
+	}
 	if serial == "" {
 		switch {
 		case replacement:
@@ -468,7 +473,7 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context, state map[string]any)
 		return nil
 	}
 	if m.discoverySerial != m.device.MeterSerial {
-		if m.corroboratedHistory(m.discoverySerial) {
+		if m.historyEvidence()[m.discoverySerial].corroborated() {
 			// Both keys have broker history. Keep its registry entry; only
 			// the selected canonical key receives this meter's state.
 			clear(m.readingsDiscovered)

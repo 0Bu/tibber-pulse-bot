@@ -130,22 +130,16 @@ func TestStreamFramesPermanentErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("returns ErrUnauthorized on HTTP 401", func(t *testing.T) {
-		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		}))
-		defer s.Close()
-
-		host := strings.TrimPrefix(s.URL, "http://")
-		client := NewClient(host, "pass", 1)
-		err := client.StreamFrames(context.Background(), 1*time.Second, func(f WSFrame) {})
-		if !errors.Is(err, ErrUnauthorized) {
-			t.Errorf("expected ErrUnauthorized, got: %v", err)
-		}
-		if !IsPermanent(err) {
-			t.Errorf("expected IsPermanent to report true for %v", err)
-		}
-	})
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer s.Close()
+			err := NewClient(s.URL, "pass", 1).StreamFrames(t.Context(), time.Second, nil)
+			checkAccessError(t, err, status)
+		})
+	}
 }
 
 func TestStreamFramesStreamingAndIdleTimeout(t *testing.T) {

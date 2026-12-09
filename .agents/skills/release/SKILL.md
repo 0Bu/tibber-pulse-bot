@@ -12,11 +12,14 @@ Releases are **automated** — for the normal case you do not tag by hand (see
 
 ## The automated flow (normal patch release)
 
-1. Merge a code change to `main`. `release.yml` triggers on pushes that touch
-   `**.go` (except `*_test.go` and `cmd/sml-inspect/**`, which are not in the
-   image), `go.mod`, `go.sum`, `Dockerfile`, or `.dockerignore` — doc / chart / workflow / test-only
-   changes do **not** release. GitHub runs one release at a time and keeps at most one
-   pending run. A burst of merges may therefore ship together in one release.
+1. `test.yml` runs the Go, policy, Compose and Helm checks on every push to
+   `main`. Its release job calls `release.yml` only after both test jobs pass
+   for that exact push SHA and the full push changes an image input: a non-test
+   Go file outside `cmd/sml-inspect/`, `go.mod`, `go.sum`, `Dockerfile` or
+   `.dockerignore`. Documentation and chart-pin updates still run the checks.
+   Each main push gets its own test run. Successful image-changing pushes
+   queue for tag creation. If a newer commit is released first, it includes
+   the earlier changes.
 2. `release.yml` reads the latest `vX.Y.Z` tag, bumps the **patch**
    (`X.Y.(Z+1)`, or `v0.1.0` if no tag exists yet), and pushes that tag as
    `github-actions[bot]`. A retry reuses the release tag already pointing at that
@@ -41,7 +44,7 @@ gates for Renovate version updates); verify that it landed.
 ## Verify a release
 
 ```bash
-gh run list --workflow=release.yml --limit 3
+gh run list --workflow=test.yml --branch=main --event=push --limit 3  # includes the release job
 gh run list --workflow=docker.yml  --limit 3
 gh run watch                                  # follow the in-flight build
 git fetch --tags origin && git tag --list 'v*' | sort -V | tail -3

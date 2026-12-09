@@ -1,5 +1,6 @@
 {{- define "tibber-pulse-bot.fullname" -}}
-{{- default .Release.Name .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- $name := default .Release.Name .Values.fullnameOverride | trunc 63 -}}
+{{- regexReplaceAll "[-.]+$" $name "" -}}
 {{- end -}}
 
 {{- define "tibber-pulse-bot.labels" -}}

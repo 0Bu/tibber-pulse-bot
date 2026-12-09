@@ -13,15 +13,32 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: test-${{ github.ref }}
+  # Every main push gets tested. A newer docs-only push must not displace
+  # an earlier pending code build that still needs a release decision.
+  group: test-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      image_changed: ${{ steps.image.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+      - name: Identify changes to the released image
+        id: image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          changed=$(scripts/release-inputs-changed.sh "$BEFORE" "$GITHUB_SHA")
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -45,6 +62,8 @@ jobs:
         run: scripts/check-drift.sh
       - name: policy selftest
         run: scripts/selftest-policy.sh
+      - name: verify release gate
+        run: /usr/bin/python3 scripts/test-release-workflow.py
 
       - name: verify Compose project isolation
         run: scripts/test-compose.sh
@@ -112,3 +131,11 @@ jobs:
           echo "fail guards: OK (misconfigurations rejected)"
       - name: verify rotation, MQTT identities and Kubernetes field types
         run: /usr/bin/python3 scripts/test-chart.py
+
+  release:
+    needs: [test, helm]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.image_changed == 'true'
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/release.yml

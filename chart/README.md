@@ -44,8 +44,8 @@ controller decrypts it into a normal `Secret` at apply-time.
 With the default strict scope, `kubeseal --raw` binds the ciphertext to the
 SealedSecret's final `metadata.name` and the namespace where it will be
 installed. The chart takes `fullnameOverride` if set, otherwise the Helm
-release name. It truncates that value to 63 characters and removes one
-trailing hyphen. The generated Secret and the Deployment's `secretKeyRef`
+release name. It truncates that value to 63 characters and removes all
+trailing hyphens and dots. The generated Secret and the Deployment's `secretKeyRef`
 use the same name.
 
 This Bash example installs the release in `default`. To name its Secret
@@ -56,9 +56,7 @@ This Bash example installs the release in `default`. To name its Secret
 RELEASE=tibber-pulse-bot
 NAMESPACE=default
 FULLNAME_OVERRIDE=''  # Use the release name by default.
-SECRET_NAME=${FULLNAME_OVERRIDE:-$RELEASE}
-SECRET_NAME=${SECRET_NAME:0:63}
-SECRET_NAME=${SECRET_NAME%-}
+SECRET_NAME=$(printf '%.63s' "${FULLNAME_OVERRIDE:-$RELEASE}" | sed -E 's/[-.]+$//')
 
 CIPHER=$(printf '%s' "${TIBBER_PULSE_PASSWORD:?set the bridge password}" | kubeseal --raw \
   --scope strict --name "$SECRET_NAME" --namespace "$NAMESPACE" \

@@ -21,7 +21,7 @@ pulse:
   #      printf '%s' "$TIBBER_PULSE_PASSWORD" | kubeseal --raw --scope strict \
   #        --name meter-east --namespace energy --controller-namespace kube-system
   #    Use the rendered SealedSecret name: fullnameOverride or the release name,
-  #    truncated to 63 characters with one trailing hyphen removed. Paste the output here:
+  #    truncated to 63 characters with all trailing hyphens and dots removed.
   sealedSecret:
     encryptedPassword: ""
     # Optional: override the SealedSecret scope. Default scope is
