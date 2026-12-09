@@ -13,6 +13,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - 'Dockerfile'
+      - '.dockerignore'
 
 permissions:
   contents: write
@@ -35,18 +36,23 @@ jobs:
       - name: Bump patch version and push tag
         id: tag
         run: |
-          LATEST=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
-          if [ -z "$LATEST" ]; then
-            NEXT="v0.1.0"
-          else
-            IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
-            NEXT="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+          set -euo pipefail
+          semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          tag=$(git tag --points-at "$GITHUB_SHA" --sort=-v:refname | awk -v re="$semver" '$0 ~ re && !tag {tag=$0} END {print tag}')
+          if [[ -z "$tag" ]]; then
+            latest=$(git tag --sort=-v:refname | awk -v re="$semver" '$0 ~ re && !tag {tag=$0} END {print tag}')
+            tag=v0.1.0
+            if [[ -n "$latest" ]]; then
+              IFS=. read -r major minor patch <<< "${latest#v}"
+              tag="v${major}.${minor}.$((10#$patch + 1))"
+            fi
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag "$NEXT"
-          git push origin "$NEXT"
-          echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
+          # A retried dispatch must use the original remote commit, also for annotated tags.
+          git fetch --no-tags origin "refs/tags/$tag"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Trigger docker build
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -57,4 +63,5 @@ jobs:
               repo: context.repo.repo,
               workflow_id: 'docker.yml',
               ref: '${{ steps.tag.outputs.tag }}',
+              inputs: {expected_commit: context.sha},
             });

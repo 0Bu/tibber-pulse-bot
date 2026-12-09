@@ -36,6 +36,9 @@ func IsPermanent(err error) bool {
 	return errors.Is(err, ErrFirmwareNoWS) || errors.Is(err, ErrUnauthorized)
 }
 
+// A push message wraps a data response in a short textual header.
+const maxBridgeHeader = 4 << 10
+
 // WSFrame is one push message from the bridge: the parsed header attributes
 // and the raw body bytes (for SML mode, this is a single SML 1.04 telegram).
 type WSFrame struct {
@@ -51,6 +54,9 @@ type WSFrame struct {
 // window — the bridge does not reliably emit close frames when the meter
 // goes silent. Set to 0 to disable.
 func (c *Client) StreamFrames(ctx context.Context, idleTimeout time.Duration, onFrame func(WSFrame)) error {
+	if c.hostErr != nil {
+		return c.hostErr
+	}
 	url := fmt.Sprintf("ws://%s/ws", c.host)
 
 	hdr := http.Header{}
@@ -58,6 +64,7 @@ func (c *Client) StreamFrames(ctx context.Context, idleTimeout time.Duration, on
 	hdr.Set("Authorization", "Basic "+cred)
 
 	conn, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		HTTPClient:      c.http,
 		HTTPHeader:      hdr,
 		CompressionMode: websocket.CompressionDisabled,
 	})
@@ -73,6 +80,7 @@ func (c *Client) StreamFrames(ctx context.Context, idleTimeout time.Duration, on
 		return fmt.Errorf("ws dial: %w", err)
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(maxBridgeResponse + maxBridgeHeader)
 
 	for {
 		readCtx := ctx
@@ -116,7 +124,7 @@ func isPeerClose(err error) bool {
 		return true
 	}
 	if status := websocket.CloseStatus(err); status != -1 {
-		return true
+		return status == websocket.StatusNormalClosure || status == websocket.StatusGoingAway || status == websocket.StatusNoStatusRcvd || status == websocket.StatusAbnormalClosure
 	}
 	// coder/websocket reports the underlying read error wrapped in a string.
 	s := err.Error()
@@ -130,7 +138,7 @@ func parseWSFrame(b []byte) (WSFrame, bool) {
 		return WSFrame{}, false
 	}
 	end := bytes.IndexByte(b, '>')
-	if end < 0 {
+	if end < 0 || end+1 > maxBridgeHeader || len(b)-end-1 > maxBridgeResponse {
 		return WSFrame{}, false
 	}
 	hdr := parseHeaderAttrs(string(b[1:end]))

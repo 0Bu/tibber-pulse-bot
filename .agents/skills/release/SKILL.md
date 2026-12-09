@@ -14,13 +14,14 @@ Releases are **automated** — for the normal case you do not tag by hand (see
 
 1. Merge a code change to `main`. `release.yml` triggers on pushes that touch
    `**.go` (except `*_test.go` and `cmd/sml-inspect/**`, which are not in the
-   image), `go.mod`, `go.sum`, or `Dockerfile` — doc / chart / workflow / test-only
+   image), `go.mod`, `go.sum`, `Dockerfile`, or `.dockerignore` — doc / chart / workflow / test-only
    changes do **not** release. Runs are serialized (`concurrency: release`), so
    two close merges get consecutive tags.
 2. `release.yml` reads the latest `vX.Y.Z` tag, bumps the **patch**
    (`X.Y.(Z+1)`, or `v0.1.0` if no tag exists yet), and pushes that tag as
-   `github-actions[bot]`.
-3. It dispatches `docker.yml` at the new tag, which runs govulncheck, builds
+   `github-actions[bot]`. A retry reuses the release tag already pointing at that
+   commit and checks its remote target before dispatching the image build.
+3. It dispatches `docker.yml` at that tag. The build verifies the expected commit, runs govulncheck, builds
    `linux/amd64,linux/arm64`, and pushes **exactly one** image tag `:X.Y.Z` to
    GHCR — no `:latest`, no floating `:X` / `:X.Y`, no `:main`, no bare `:<sha>`.
 4. `docker.yml` then dispatches `renovate.yaml`, which opens a PR bumping the

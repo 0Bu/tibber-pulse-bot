@@ -101,13 +101,13 @@ func BuildConfig(name string, spec SensorSpec, dev Device, stateTopic string, op
 		device["configuration_url"] = "http://" + dev.BridgeHost + "/"
 	}
 	cfg := Config{
-		"name":            spec.FriendlyName,
-		"has_entity_name": true,
-		"unique_id":       uniqueID,
-		"object_id":       uniqueID,
-		"state_topic":     stateTopic,
-		"value_template":  valueTemplate(name, spec),
-		"device":          device,
+		"name": spec.FriendlyName,
+
+		"unique_id":         uniqueID,
+		"default_entity_id": spec.component() + "." + uniqueID,
+		"state_topic":       stateTopic,
+		"value_template":    valueTemplate(name, spec, dev.MeterSerial),
+		"device":            device,
 	}
 	if len(opts) > 0 {
 		if opts[0].AvailabilityTopic != "" {
@@ -134,11 +134,15 @@ func BuildConfig(name string, spec SensorSpec, dev Device, stateTopic string, op
 	return cfg
 }
 
-func valueTemplate(name string, spec SensorSpec) string {
+// Guard the shared state topic by meter identity. A retained discovery config
+// from a previous installation must never attribute a new meter's energy to it.
+// Home Assistant interprets the literal None as an unknown MQTT sensor value.
+func valueTemplate(name string, spec SensorSpec, serial string) string {
+	selectValue := fmt.Sprintf("{%% set v = value_json.get(%q) if value_json.get('meter_serial') == %q else none %%}", name, serial)
 	if spec.component() == "binary_sensor" {
-		return fmt.Sprintf("{{ 'ON' if value_json.%s else 'OFF' }}", name)
+		return selectValue + "{{ 'ON' if v is true else 'OFF' if v is false else 'None' }}"
 	}
-	return fmt.Sprintf("{{ value_json.%s }}", name)
+	return selectValue + "{{ v if v is not none else 'None' }}"
 }
 
 // ConfigTopic is where the discovery payload must be published.

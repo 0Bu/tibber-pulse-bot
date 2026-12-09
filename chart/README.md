@@ -86,6 +86,33 @@ helm install tibber-pulse-bot ./chart \
   --set mqtt.host=mosquitto.default.svc.cluster.local
 ```
 
+## Password rotation
+
+The process reads `TIBBER_PULSE_PASSWORD` at startup. The generated Secret keeps
+that key across upgrades. The chart also stores a non-secret, versioned marker in
+each chart-managed Secret. The replacement Pod waits for that key before it
+starts, including while the Sealed Secrets controller is decrypting a change.
+
+- With a SealedSecret, changing the ciphertext triggers a rollout automatically.
+  The Secret name and namespace used for sealing stay the same.
+- With an inline password, a Helm install or upgrade uses the Helm release
+  revision. Each upgrade restarts the Pod. Renderers such as Argo CD use a
+  fixed Helm revision. In that case, change `pulse.passwordRevision` to a new
+  non-secret value in the same commit as each inline rotation.
+- With `pulse.existingSecret`, update the external Secret first. Then change
+  `pulse.passwordRevision` or run `kubectl rollout restart deployment/<name>`.
+  Pointing the release at a newly named Secret also triggers a rollout.
+
+## Multiple meters
+
+Install one release per bridge and set a distinct `mqtt.topic` for each meter
+sharing the broker. The default MQTT client ID derives from the release name
+and Kubernetes namespace. Set `mqtt.clientID` explicitly when installations
+in different clusters share both names or the broker ACL requires a specific
+ID. To keep the earlier chart's ID during upgrade, set it to
+`tibber-pulse-bot` for that installation. Use `replicaCount: 0` to pause a
+release and `replicaCount: 1` to resume it.
+
 ## Configuration
 
 Top-level keys in `values.yaml`:
@@ -98,13 +125,14 @@ Top-level keys in `values.yaml`:
 | `pulse.host` | `""` (required) | Bridge IP / hostname |
 | `pulse.node` | `1` | Bridge node id |
 | `pulse.password` | `""` | Inline password (dev only) |
+| `pulse.passwordRevision` | `""` | Non-secret rotation counter for an inline GitOps password or existing Secret |
 | `pulse.sealedSecret.encryptedPassword` | `""` | `kubeseal --raw` ciphertext — chart renders a `SealedSecret` |
 | `pulse.sealedSecret.scope` | `""` | Override SealedSecret scope (`namespace-wide`, `cluster-wide`) |
 | `pulse.existingSecret` | `""` | Name of existing Secret with key `TIBBER_PULSE_PASSWORD` |
 | `mqtt.host` | `""` (required) | MQTT broker host |
 | `mqtt.port` | `1883` | MQTT broker port |
 | `mqtt.topic` | `tibber/pulse` | Topic prefix |
-| `mqtt.clientID` | `tibber-pulse-bot` | MQTT client id |
+| `mqtt.clientID` | release- and namespace-specific | MQTT client ID override |
 | `mode` | `push` | `push` (WebSocket) or `poll` (HTTP) |
 | `pollInterval` | `10s` | Poll cadence (poll mode, and push mode after its automatic fallback to poll) |
 | `wsIdleTimeout` | `60s` | Reconnect WS if no message arrives |
@@ -115,7 +143,7 @@ Top-level keys in `values.yaml`:
 | `homeAssistant.discoveryPrefix` | `homeassistant` | HA discovery topic prefix |
 | `homeAssistant.expireAfter` | `0` | HA `expire_after` seconds for readings: `0` = auto (30 s push, `max(30, 3×pollInterval)` poll and after a push→poll fallback), `>0` = that value, `<0` = disabled; diagnostics get `max(3×metricsInterval, readings value)` |
 | `metricsInterval` | `60s` | Reduced bridge diagnostics JSON cadence; `0` disables |
-| `replicaCount` | `1` | Deployment replica count |
+| `replicaCount` | `1` | Set to `0` to pause or `1` to run |
 | `resources` | 10m / 16Mi req, 64Mi limit | Container resource requests/limits |
 | `podAnnotations` | `{}` | Additional pod annotations |
 | `podSecurityContext` | non-root UID/GID 65532 | Pod-level security context |

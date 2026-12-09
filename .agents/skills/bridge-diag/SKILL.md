@@ -62,9 +62,9 @@ curl -i -N -u "admin:$TIBBER_PULSE_PASSWORD" \
 If the bridge returns `404 Not Found`, its firmware does not support WebSocket streaming.
 The bot handles this on its own: in `--mode push` it logs
 `ws not supported by bridge firmware (HTTP 404): falling back to poll` and
-switches to polling at `--interval`. It also falls back when `/ws` connects but
-delivers no frame within the first 15 s while an HTTP poll of the data endpoint
-succeeds. Pinning `--mode poll` just skips that probe.
+switches to polling at `--interval`. It also probes HTTP if no usable push telegram arrives, initially after at most
+15 seconds and subsequently after the configured idle timeout. This fallback
+requires a decodable HTTP meter reading. Pinning `--mode poll` just skips that probe.
 
 ## 4. Bridge Webserver Prerequisite (Param 39)
 

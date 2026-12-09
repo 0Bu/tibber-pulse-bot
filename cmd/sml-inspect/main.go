@@ -102,7 +102,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, strings.Repeat("-", 75))
 	for _, r := range readings {
 		valStr := ""
-		if r.Raw == "" {
+		if r.Bool != nil {
+			valStr = fmt.Sprint(*r.Bool)
+		} else if r.Raw == "" {
 			if r.Unit != "" {
 				valStr = fmt.Sprintf("%.3f %s", r.Value, r.Unit)
 			} else {

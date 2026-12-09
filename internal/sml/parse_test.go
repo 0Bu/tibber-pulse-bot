@@ -80,6 +80,10 @@ func TestUnitSymbol(t *testing.T) {
 		{0x21, "A"},
 		{0x23, "V"},
 		{0x2C, "Hz"},
+		{0x1f, "VAh"},
+		{0x20, "varh"},
+		{0x07, "s"},
+		{0x09, "°C"},
 		{0xFF, ""}, // unknown
 	}
 	for _, tt := range tests {

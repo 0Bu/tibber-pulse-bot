@@ -12,6 +12,8 @@ pulse:
   #
   # 1) inline plain password (dev only — DO NOT commit to git)
   password: ""
+  # Non-secret rotation counter for template-based GitOps or existingSecret.
+  passwordRevision: ""
   #
   # 2) sealed-secret ciphertext checked into git (recommended for GitOps);
   #    requires the bitnami sealed-secrets controller running in-cluster.
@@ -38,7 +40,7 @@ mqtt:
   host: ""              # required, e.g. mosquitto.default.svc.cluster.local
   port: 1883
   topic: "tibber/pulse"
-  clientID: "tibber-pulse-bot"
+  clientID: ""          # defaults to an ID derived from release namespace and name
 
 # Home Assistant MQTT-Discovery — readings and diagnostics become entities
 # under one device named after the meter serial.
@@ -66,7 +68,7 @@ verbose: false
 
 # Standard chart knobs
 fullnameOverride: ""
-replicaCount: 1
+replicaCount: 1         # 0 pauses the bot; 1 publishes for this meter
 resources:
   requests:
     cpu: 10m

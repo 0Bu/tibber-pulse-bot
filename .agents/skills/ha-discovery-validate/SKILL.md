@@ -11,14 +11,14 @@ Verify the Home Assistant MQTT Discovery integration contracts:
 2. Readings and bridge diagnostics are grouped together under a single Home Assistant device keyed by the meter serial number.
 3. Discovery configs are published with `retain: true`, while state topics (`readings`, `diagnostics`) are `retain: false`.
 4. Every entity carries the shared availability topic `<topic-prefix>/status` and, unless disabled, an `expire_after`.
-5. Stale discovery configurations from older bot versions are cleaned up via the retained message sweep.
+5. Retained configs are reconciled by device identity and state topic; cleanup requires a discovery subscription.
 
 ## 1. Run Discovery Parity Tests
 
 ```bash
 go test -v ./internal/sml -run TestObisNamesHaveDiscoverySpecs
 go test -v ./internal/discovery
-go test -v ./internal/output -run "TestDiscovery|TestLegacyBridgeDiscovery|TestEnumerateRetainedConfigs|TestMQTTSinkClosePublishesOffline"
+go test -v ./internal/output -run "TestDiscovery|TestRetainedCleanupAfterRestartAndLateReplay|TestMeterHandover|TestMQTTSinkClosePublishesOffline"
 go test -v ./cmd/tibber-pulse-bot -run TestCalculateExpiration
 ```
 
@@ -46,8 +46,7 @@ MQTT sink in `internal/output/output.go`:
   - `--expire-after N > 0`: readings N; diagnostics `max(N, 3 × --metrics-interval)`.
   - `--expire-after < 0`: disabled for both.
   - `--metrics-interval 0`: no `expire_after` on diagnostics.
-  The sink chooses between the two values by comparing the state topic to
-  `<prefix>/readings` / `<prefix>/diagnostics` — a new state topic needs its own branch there.
+  Reading and diagnostic announcements must use their respective expiration values.
 
 ## 3. Live check (optional, needs a broker)
 

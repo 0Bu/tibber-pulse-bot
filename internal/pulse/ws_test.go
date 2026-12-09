@@ -97,6 +97,10 @@ func TestIsPeerClose(t *testing.T) {
 		{"io.EOF", io.EOF, true},
 		{"wrapped EOF string", errors.New("ws read: unexpected EOF"), true},
 		{"connection reset", errors.New("read tcp: connection reset by peer"), true},
+		{"normal close", websocket.CloseError{Code: websocket.StatusNormalClosure}, true},
+		{"going away", websocket.CloseError{Code: websocket.StatusGoingAway}, true},
+		{"policy violation", websocket.CloseError{Code: websocket.StatusPolicyViolation, Reason: "EOF"}, false},
+		{"server error", websocket.CloseError{Code: websocket.StatusInternalError}, false},
 		{"generic error", errors.New("some protocol error"), false},
 	}
 	for _, tt := range tests {
@@ -215,4 +219,38 @@ func TestStreamFramesStreamingAndIdleTimeout(t *testing.T) {
 			t.Errorf("IsPermanent should be false for ErrIdleTimeout")
 		}
 	})
+}
+
+func TestWSHandshakeBounded(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer server.Close()
+	client := NewClient(server.URL, "test", 1)
+	client.http.Timeout = 50 * time.Millisecond
+	guard, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err := client.StreamFrames(guard, 0, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || guard.Err() != nil {
+		t.Errorf("handshake timeout: %v (guard=%v)", err, guard.Err())
+	}
+}
+
+func TestStreamLargerTelegram(t *testing.T) {
+	body := strings.Repeat("x", 64<<10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageBinary, []byte("<topic:test/sml>"+body))
+		<-conn.CloseRead(r.Context()).Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	received := 0
+	err := NewClient(server.URL, "test", 1).StreamFrames(ctx, time.Second, func(f WSFrame) { received = len(f.Body); cancel() })
+	if received != len(body) {
+		t.Fatalf("received %d of %d bytes: %v", received, len(body), err)
+	}
 }

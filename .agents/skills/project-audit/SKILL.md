@@ -145,8 +145,8 @@ A lone `/data.json` or `/metrics.json` without the modern counterpart → drift.
 ## 10. README behavioural claims vs code
 
 Spot-check that headline claims still hold: default acquisition mode (`push`)
-and its automatic fall-back to poll (on `/ws` 404, or no WS frame while HTTP
-works),
+and its automatic fall-back to poll (on `/ws` 404, or missing usable WS telegrams while HTTP
+supplies decodable readings),
 the `--mqtt-host` present/absent stdout behaviour, and the "no `:latest`,
 single `:X.Y.Z` tag" release claim vs `.github/workflows/docker.yml`. Also
 confirm no doc pins a toolchain / base-image version that Renovate bumps

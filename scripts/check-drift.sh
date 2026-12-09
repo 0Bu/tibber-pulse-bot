@@ -42,15 +42,34 @@ done
 [ "$n" = 0 ] && ok "chart template values documented in chart/README.md"
 
 # 3. One pinned image version+digest everywhere; Chart.yaml appVersion agrees.
-pins=$(grep -hoE '[0-9]+\.[0-9]+\.[0-9]+@sha256:[a-f0-9]{64}' chart/values.yaml docker-compose.yml README.md AGENTS.md 2>/dev/null | sort -u)
-app=$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' chart/Chart.yaml)
-if [ "$(grep -c . <<<"$pins")" -ne 1 ]; then
-  drift "image pins disagree across chart/values.yaml, docker-compose.yml, README.md: $(tr '\n' ' ' <<<"$pins")"
-elif [ "${pins%%@*}" != "$app" ]; then
-  drift "chart/Chart.yaml appVersion $app != pinned image ${pins%%@*}"
-else
-  ok "image pin ${pins%%@*} consistent (appVersion $app)"
+pin_pattern='[0-9]+\.[0-9]+\.[0-9]+@sha256:[a-f0-9]{64}'
+image='ghcr\.io/0bu/tibber-pulse-bot'
+repository=ghcr.io/0bu/tibber-pulse-bot
+chart_image_value() {
+  awk -v key="$1:" '/^[^[:space:]#]/ {image = ($1 == "image:")} image && $1 == key {print $2}' chart/values.yaml | tr -d "\"'"
+}
+pin=$(chart_image_value tag)
+if [ "$(chart_image_value repository)" != "$repository" ]; then
+  drift "chart/values.yaml must pin the $repository image"
 fi
+compose_image=$(awk '
+  /^[^[:space:]#]/ {services = ($1 == "services:"); bot = 0}
+  /^  [^[:space:]#]/ {bot = services && $1 == "tibber-pulse-bot:"}
+  bot && /^    image:/ {print $2}' docker-compose.yml | tr -d "\"'")
+if [ "$compose_image" != "$repository:$pin" ]; then
+  drift "docker-compose.yml must pin the chart image repository, version and digest"
+fi
+app=$(sed -nE 's/^appVersion:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/p' chart/Chart.yaml)
+if ! [[ "$pin" =~ ^${pin_pattern}$ ]] || [ "${pin%%@*}" != "$app" ]; then
+  drift "chart image tag must pin appVersion $app and a SHA-256 digest"
+fi
+for file in README.md AGENTS.md; do
+  pins=$(grep -oE "$image:[A-Za-z0-9_@.:-]+" "$file" | sed 's/^[^:]*://' | sort -u)
+  if [[ -z "$pins" || "$pins" != "$pin" ]]; then
+    drift "$file must pin the chart image version and digest"
+  fi
+done
+if [ "$fail" = 0 ]; then ok "image pin ${pin%%@*} consistent in chart, Compose and docs"; fi
 
 # 4. Repo paths named in AGENTS.md exist (build outputs excluded).
 n=0

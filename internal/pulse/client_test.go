@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -19,12 +21,14 @@ func TestCleanHost(t *testing.T) {
 		{"http://192.168.1.50", "192.168.1.50"},
 		{"HTTP://192.168.1.50/", "192.168.1.50"},
 		{"http://192.168.1.50/", "192.168.1.50"},
-		{"https://bridge.local:8080/", "bridge.local:8080"},
-		{"ws://10.0.0.1/ws", "10.0.0.1/ws"},
+		{"bridge.local:8080", "bridge.local:8080"},
+		{"ws://10.0.0.1/ws", "10.0.0.1"},
+		{"::1", "[::1]"},
+		{"http://[::1]:8080", "[::1]:8080"},
 		{"  192.168.1.100  ", "192.168.1.100"},
 	}
 	for _, tc := range cases {
-		if got := cleanHost(tc.in); got != tc.want {
+		if got, err := parseHost(tc.in); err != nil || got != tc.want {
 			t.Errorf("cleanHost(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
@@ -116,18 +120,10 @@ func TestHTTPClientEndpoints(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FetchMetrics error: %v", err)
 		}
-		if metrics.BatteryVoltage != 3.61 {
-			t.Errorf("BatteryVoltage = %v, want 3.61", metrics.BatteryVoltage)
-		}
-		if metrics.Temperature != 21.5 {
-			t.Errorf("Temperature = %v, want 21.5", metrics.Temperature)
-		}
-		if metrics.AvgRSSI != -65.0 {
-			t.Errorf("AvgRSSI = %v, want -65.0", metrics.AvgRSSI)
-		}
-		if metrics.MeterCorruptCountRecv != 4 {
-			t.Errorf("MeterCorruptCountRecv = %d, want 4", metrics.MeterCorruptCountRecv)
-		}
+		checkMeasurement(t, metrics.BatteryVoltage, 3.61)
+		checkMeasurement(t, metrics.Temperature, 21.5)
+		checkMeasurement(t, metrics.AvgRSSI, -65.0)
+		checkMeasurement(t, metrics.MeterCorruptCountRecv, 4)
 	})
 
 	t.Run("FetchNode existing", func(t *testing.T) {
@@ -138,12 +134,8 @@ func TestHTTPClientEndpoints(t *testing.T) {
 		if node.EUI != "0011223344556677" {
 			t.Errorf("EUI = %q, want 0011223344556677", node.EUI)
 		}
-		if !node.Available {
-			t.Errorf("Available = false, want true")
-		}
-		if node.LastDataMS != 2500 {
-			t.Errorf("LastDataMS = %d, want 2500", node.LastDataMS)
-		}
+		checkMeasurement(t, node.Available, true)
+		checkMeasurement(t, node.LastDataMS, 2500)
 	})
 
 	t.Run("FetchNode missing nodeID", func(t *testing.T) {
@@ -159,9 +151,7 @@ func TestHTTPClientEndpoints(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FetchStatus error: %v", err)
 		}
-		if status.WiFi.RSSI != -55 {
-			t.Errorf("WiFi.RSSI = %d, want -55", status.WiFi.RSSI)
-		}
+		checkMeasurement(t, status.WiFi.RSSI, -55)
 	})
 
 	t.Run("Authentication failure", func(t *testing.T) {
@@ -201,18 +191,10 @@ func TestFetchMetricsHardwareFormat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchMetrics error: %v", err)
 	}
-	if m.BatteryVoltage != 2.973 {
-		t.Errorf("BatteryVoltage = %v, want 2.973", m.BatteryVoltage)
-	}
-	if m.Temperature != 25.33 {
-		t.Errorf("Temperature = %v, want 25.33", m.Temperature)
-	}
-	if m.AvgRSSI != -60.58 {
-		t.Errorf("AvgRSSI = %v, want -60.58", m.AvgRSSI)
-	}
-	if m.MeterCorruptCountRecv != 7 {
-		t.Errorf("MeterCorruptCountRecv = %d, want 7", m.MeterCorruptCountRecv)
-	}
+	checkMeasurement(t, m.BatteryVoltage, 2.973)
+	checkMeasurement(t, m.Temperature, 25.33)
+	checkMeasurement(t, m.AvgRSSI, -60.58)
+	checkMeasurement(t, m.MeterCorruptCountRecv, 7)
 }
 
 func TestFetchNodeSingleObjectFormat(t *testing.T) {
@@ -236,12 +218,8 @@ func TestFetchNodeSingleObjectFormat(t *testing.T) {
 	if node.EUI != "0011223344556677" {
 		t.Errorf("EUI = %q, want 0011223344556677", node.EUI)
 	}
-	if !node.Available {
-		t.Errorf("Available = false, want true")
-	}
-	if node.LastDataMS != 3200 {
-		t.Errorf("LastDataMS = %d, want 3200", node.LastDataMS)
-	}
+	checkMeasurement(t, node.Available, true)
+	checkMeasurement(t, node.LastDataMS, 3200)
 }
 
 func TestFetchNodeSingleObjectFormatMismatch(t *testing.T) {
@@ -339,18 +317,10 @@ func TestModernFirmwareEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchMetrics error: %v", err)
 	}
-	if m.BatteryVoltage != 2.95 {
-		t.Errorf("BatteryVoltage = %v, want 2.95", m.BatteryVoltage)
-	}
-	if m.Temperature != 23.67 {
-		t.Errorf("Temperature = %v, want 23.67", m.Temperature)
-	}
-	if m.AvgRSSI != -55.9 {
-		t.Errorf("AvgRSSI = %v, want -55.9", m.AvgRSSI)
-	}
-	if m.MeterCorruptCountRecv != 0 {
-		t.Errorf("MeterCorruptCountRecv = %d, want 0", m.MeterCorruptCountRecv)
-	}
+	checkMeasurement(t, m.BatteryVoltage, 2.95)
+	checkMeasurement(t, m.Temperature, 23.67)
+	checkMeasurement(t, m.AvgRSSI, -55.9)
+	checkMeasurement(t, m.MeterCorruptCountRecv, 0)
 	if nodeMetricsHits != 1 {
 		t.Errorf("nodeMetricsHits = %d, want 1", nodeMetricsHits)
 	}
@@ -424,12 +394,8 @@ func TestLegacyFirmwareFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchMetrics error: %v", err)
 	}
-	if m.BatteryVoltage != 3.61 {
-		t.Errorf("BatteryVoltage = %v, want 3.61", m.BatteryVoltage)
-	}
-	if m.MeterCorruptCountRecv != 3 {
-		t.Errorf("MeterCorruptCountRecv = %d, want 3", m.MeterCorruptCountRecv)
-	}
+	checkMeasurement(t, m.BatteryVoltage, 3.61)
+	checkMeasurement(t, m.MeterCorruptCountRecv, 3)
 	if legacyMetricsHits != 1 {
 		t.Errorf("legacyMetricsHits = %d, want 1", legacyMetricsHits)
 	}
@@ -473,5 +439,127 @@ func TestEndpointCacheInvalidationOn404(t *testing.T) {
 	data, err = client.FetchData(ctx)
 	if err != nil || string(data) != "modern" {
 		t.Fatalf("expected modern after invalidation, got %s, err=%v", string(data), err)
+	}
+}
+
+func checkMeasurement[T comparable](t *testing.T, got *T, want T) {
+	t.Helper()
+	if got == nil {
+		t.Errorf("missing measurement, want %v", want)
+	} else if *got != want {
+		t.Errorf("got %v, want %v", *got, want)
+	}
+}
+
+func TestRejectInvalidBridgeAddresses(t *testing.T) {
+	for _, address := range []string{"https://example.test", "WSS://example.test/ws", "http://example.test/path", "http://", "http://a:b@example.org", "host:65536"} {
+		if ValidateHost(address) == nil {
+			t.Errorf("accepted %q", address)
+		}
+		client := NewClient(address, "test", 1)
+		if _, err := client.FetchData(t.Context()); !errors.Is(err, client.hostErr) || err == nil {
+			t.Errorf("FetchData(%q): %v", address, err)
+		}
+		if err := client.StreamFrames(t.Context(), 0, nil); !errors.Is(err, client.hostErr) || err == nil {
+			t.Errorf("StreamFrames(%q): %v", address, err)
+		}
+	}
+}
+
+func TestFetchDataSkipsEmptyOrHTML(t *testing.T) {
+	for _, reply := range []string{"", "<!doctype html><title>Bridge</title>"} {
+		var modernHits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/node_data.json" {
+				modernHits.Add(1)
+				_, _ = io.WriteString(w, reply)
+				return
+			}
+			_, _ = io.WriteString(w, "legacy-data")
+		}))
+		t.Cleanup(server.Close)
+		client := NewClient(server.URL, "test", 1)
+		for range 2 {
+			data, err := client.FetchData(t.Context())
+			if err != nil || string(data) != "legacy-data" {
+				t.Fatalf("got %q, err=%v", data, err)
+			}
+		}
+		if modernHits.Load() != 1 {
+			t.Errorf("did not cache legacy endpoint after reply %q", reply)
+		}
+	}
+}
+
+func TestHTTPResponseLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", maxBridgeResponse+1))
+	}))
+	defer server.Close()
+	_, err := NewClient(server.URL, "test", 1).FetchData(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected size error, got %v", err)
+	}
+}
+
+func TestMetricsPresence(t *testing.T) {
+	for _, input := range []string{`{}`, `null`, `{"node":{"temperature":"n/a"}}`, `{"hub":{"meter_corrupt_reading_count_received_delta":5}}`} {
+		if _, err := parseMetrics([]byte(input)); err == nil {
+			t.Errorf("accepted %s", input)
+		}
+	}
+	for _, body := range []string{`{"battery_voltage":0}`, `{"node":{"battery_voltage":0},"hub":{"meter_corrupt_reading_count_received_delta":3}}`} {
+		m, err := parseMetrics([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkMeasurement(t, m.BatteryVoltage, 0)
+		if m.Temperature != nil || m.AvgRSSI != nil || m.MeterCorruptCountRecv != nil {
+			t.Errorf("unexpected measurements for %s", body)
+		}
+	}
+}
+
+func TestMetricsFallsBackOnUnknownSchema(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/node_metrics.json" {
+			_, _ = io.WriteString(w, "<html>Bridge</html>")
+			return
+		}
+		_, _ = io.WriteString(w, `{"node_status":{"node_temperature":0}}`)
+	}))
+	defer server.Close()
+	m, err := NewClient(server.URL, "test", 1).FetchMetrics(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMeasurement(t, m.Temperature, 0)
+}
+
+func TestOptionalNodeAndStatusFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/nodes.json":
+			_, _ = io.WriteString(w, `[{"node_id":1,"available":false}]`)
+		case "/status.json":
+			_, _ = io.WriteString(w, `{"wifi_status":{}}`)
+		}
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, "test", 1)
+	n, err := client.FetchNode(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMeasurement(t, n.Available, false)
+	if n.LastDataMS != nil {
+		t.Error("absent last_data_ms was filled")
+	}
+	s, err := client.FetchStatus(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.WiFi.RSSI != nil {
+		t.Error("absent rssi was filled")
 	}
 }

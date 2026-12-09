@@ -75,7 +75,7 @@ helm template test-features chart \
   --set mqtt.host=mosquitto.default.svc.cluster.local \
   --set pulse.password=dummy \
   --set verbose=true \
-  --set fullnameOverride=custom-bot | grep -E '(\- -v|name: custom-bot)'
+  --set fullnameOverride=custom-bot | grep -E '(\- -v|name: "custom-bot")'
 ```
 
 ## 5. Home Assistant expiration knob
@@ -98,3 +98,9 @@ done
 
 Expect no `--expire-after` line for `0`, `--expire-after=45` and
 `--expire-after=-1` for the other two.
+
+## Password rotation and MQTT identities
+
+Run `/usr/bin/python3 scripts/test-chart.py` with Helm and PyYAML installed.
+It verifies the rotation markers, client IDs, replica guard, and Kubernetes
+field types in parsed manifests.

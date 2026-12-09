@@ -39,13 +39,13 @@ func TestReadingState(t *testing.T) {
 
 func TestDiagnosticStateIsReduced(t *testing.T) {
 	var status pulse.Status
-	status.WiFi.RSSI = -55
+	status.WiFi.RSSI = ptr(-55)
 	u := BridgeUpdate{
 		Metrics: pulse.Metrics{
-			BatteryVoltage: 3.3, Temperature: 21.5, AvgRSSI: -67,
-			MeterCorruptCountRecv: 2,
+			BatteryVoltage: ptr(3.3), Temperature: ptr(21.5), AvgRSSI: ptr(-67.0),
+			MeterCorruptCountRecv: ptr(2),
 		},
-		Node:   &pulse.Node{Available: true, LastDataMS: 2500},
+		Node:   &pulse.Node{Available: ptr(true), LastDataMS: ptr(int64(2500))},
 		Status: &status,
 	}
 	got := diagnosticState(u)
@@ -75,7 +75,7 @@ func TestDiagnosticStateIsReduced(t *testing.T) {
 }
 
 func TestDiagnosticStateOmitsFailedOptionalEndpoints(t *testing.T) {
-	got := diagnosticState(BridgeUpdate{Metrics: pulse.Metrics{BatteryVoltage: 3.3}})
+	got := diagnosticState(BridgeUpdate{Metrics: pulse.Metrics{BatteryVoltage: ptr(3.3)}})
 	for _, key := range []string{"bridge_available", "last_data_age", "wifi_rssi"} {
 		if _, ok := got[key]; ok {
 			t.Errorf("%q should be absent without its endpoint", key)
@@ -96,7 +96,7 @@ func TestShort(t *testing.T) {
 	}
 }
 
-var errFakeNoSub = errors.New("fake: subscribe unsupported")
+func ptr[T any](x T) *T { return &x }
 
 type fakeToken struct{ err error }
 
@@ -161,7 +161,7 @@ func (c *fakeMQTTClient) Subscribe(topic string, qos byte, h mqtt.MessageHandler
 	if c.subFunc != nil {
 		return c.subFunc(topic, qos, h)
 	}
-	return &fakeToken{err: errFakeNoSub}
+	return &fakeToken{}
 }
 func (c *fakeMQTTClient) Unsubscribe(...string) mqtt.Token { return &fakeToken{} }
 func (c *fakeMQTTClient) Disconnect(uint)                  {}
@@ -184,9 +184,9 @@ func newTestMQTTSink(client *fakeMQTTClient, discoveryPrefix string) *MQTTSink {
 		diagnosticsExpireAfter: 180,
 		readingsDiscovered:     map[string]bool{},
 		diagnosticsDiscovered:  map[string]bool{},
-		legacyCleaned:          map[string]bool{},
-		diagnostics:            map[string]any{},
-		device:                 discovery.Device{BridgeHost: "192.168.1.5"},
+
+		diagnostics: map[string]any{},
+		device:      discovery.Device{BridgeHost: "192.168.1.5"},
 	}
 }
 
@@ -220,7 +220,7 @@ func TestPublishUsesOneReadingsTopic(t *testing.T) {
 func TestPublishBridgeUpdateUsesOneDiagnosticsTopic(t *testing.T) {
 	client := newFakeMQTTClient()
 	m := newTestMQTTSink(client, "")
-	if err := m.PublishBridgeUpdate(BridgeUpdate{Metrics: pulse.Metrics{BatteryVoltage: 3.3}}); err != nil {
+	if err := m.PublishBridgeUpdate(context.Background(), BridgeUpdate{Metrics: pulse.Metrics{BatteryVoltage: ptr(3.3)}}); err != nil {
 		t.Fatalf("PublishBridgeUpdate: %v", err)
 	}
 	topics := client.stateTopics("tibber/pulse")
@@ -233,10 +233,10 @@ func TestDiscoveryGroupsReadingsAndDiagnosticsOnOneDevice(t *testing.T) {
 	client := newFakeMQTTClient()
 	m := newTestMQTTSink(client, "homeassistant")
 	var status pulse.Status
-	status.WiFi.RSSI = -55
-	if err := m.PublishBridgeUpdate(BridgeUpdate{
-		Metrics: pulse.Metrics{BatteryVoltage: 3.3, Temperature: 21, AvgRSSI: -67},
-		Node:    &pulse.Node{Available: true, LastDataMS: 1000},
+	status.WiFi.RSSI = ptr(-55)
+	if err := m.PublishBridgeUpdate(context.Background(), BridgeUpdate{
+		Metrics: pulse.Metrics{BatteryVoltage: ptr(3.3), Temperature: ptr(21.0), AvgRSSI: ptr(-67.0)},
+		Node:    &pulse.Node{Available: ptr(true), LastDataMS: ptr(int64(1000))},
 		Status:  &status,
 	}); err != nil {
 		t.Fatalf("PublishBridgeUpdate: %v", err)
@@ -263,9 +263,6 @@ func TestDiscoveryGroupsReadingsAndDiagnosticsOnOneDevice(t *testing.T) {
 	if diag["entity_category"] != "diagnostic" {
 		t.Errorf("entity_category = %v", diag["entity_category"])
 	}
-	if diag["value_template"] != "{{ 'ON' if value_json.bridge_available else 'OFF' }}" {
-		t.Errorf("diagnostic value_template = %v", diag["value_template"])
-	}
 	powerDev := power["device"].(map[string]any)
 	diagDev := diag["device"].(map[string]any)
 	if powerDev["name"] != diagDev["name"] || powerDev["name"] != "Tibber Pulse LGZ-81199038" {
@@ -277,43 +274,6 @@ func TestDiscoveryGroupsReadingsAndDiagnosticsOnOneDevice(t *testing.T) {
 	stateTopics := client.stateTopics("tibber/pulse")
 	if len(stateTopics) != 2 {
 		t.Fatalf("state topics = %v, want readings + diagnostics", stateTopics)
-	}
-}
-
-func TestLegacyBridgeDiscoveryCleanupWithoutSubscribe(t *testing.T) {
-	client := newFakeMQTTClient()
-	m := newTestMQTTSink(client, "homeassistant")
-	if err := m.PublishBridgeUpdate(BridgeUpdate{
-		Node: &pulse.Node{EUI: "30FB10FFFE9326A9"},
-	}); err != nil {
-		t.Fatalf("PublishBridgeUpdate: %v", err)
-	}
-	for _, dev := range []discovery.LegacyBridgeDevice{
-		{Host: "192.168.1.5"},
-		{Host: "192.168.1.5", EUI: "30FB10FFFE9326A9"},
-	} {
-		topic := discovery.LegacyBridgeConfigTopic("homeassistant", "rssi", "sensor", dev)
-		msg, ok := client.message(topic)
-		if !ok || msg.payload != "" || !msg.retain {
-			t.Errorf("legacy cleanup %q = %#v, published=%v", topic, msg, ok)
-		}
-	}
-}
-
-func TestBridgeObjectID(t *testing.T) {
-	tests := []struct {
-		topic, prefix, want string
-		ok                  bool
-	}{
-		{"homeassistant/sensor/tibber-pulse-bridge-abc_rssi/config", "homeassistant", "tibber-pulse-bridge-abc_rssi", true},
-		{"homeassistant/sensor/tibber_pulse_lgz_power_total/config", "homeassistant", "", false},
-		{"homeassistant/sensor/tibber-pulse-bridge-abc_rssi/state", "homeassistant", "", false},
-	}
-	for _, tt := range tests {
-		got, ok := bridgeObjectID(tt.topic, tt.prefix)
-		if got != tt.want || ok != tt.ok {
-			t.Errorf("bridgeObjectID(%q) = (%q,%v), want (%q,%v)", tt.topic, got, ok, tt.want, tt.ok)
-		}
 	}
 }
 
@@ -345,67 +305,6 @@ func (m *fakeMQTTMessage) Topic() string     { return m.topic }
 func (m *fakeMQTTMessage) MessageID() uint16 { return 0 }
 func (m *fakeMQTTMessage) Payload() []byte   { return m.payload }
 func (m *fakeMQTTMessage) Ack()              {}
-
-func TestEnumerateRetainedConfigsSweepSuccess(t *testing.T) {
-	client := newFakeMQTTClient()
-	client.subFunc = func(topic string, qos byte, callback mqtt.MessageHandler) mqtt.Token {
-		go func() {
-			time.Sleep(10 * time.Millisecond)
-			callback(client, &fakeMQTTMessage{
-				topic:   "homeassistant/sensor/tibber-pulse-bridge-192_168_1_5_rssi/config",
-				payload: []byte(`{"name":"rssi"}`),
-			})
-			time.Sleep(10 * time.Millisecond)
-			callback(client, &fakeMQTTMessage{
-				topic:   "homeassistant/sensor/tibber-pulse-bridge-192_168_1_5_battery/config",
-				payload: []byte(`{"name":"battery"}`),
-			})
-		}()
-		return &fakeToken{}
-	}
-
-	m := newTestMQTTSink(client, "homeassistant")
-	found, ok := m.enumerateRetainedConfigs()
-	if !ok {
-		t.Fatal("enumerateRetainedConfigs failed")
-	}
-	if len(found) != 2 {
-		t.Fatalf("expected 2 retained topics, got %d: %v", len(found), found)
-	}
-
-	// Now verify cleanupLegacyBridgeDiscovery clears them with empty retained message
-	m.cleanupLegacyBridgeDiscovery("192.168.1.5", "")
-	for top := range found {
-		msg, ok := client.message(top)
-		if !ok || msg.payload != "" || !msg.retain {
-			t.Errorf("stale config %q was not cleared with empty retained message: %+v", top, msg)
-		}
-	}
-}
-
-func TestEnumerateRetainedConfigsEmptyBroker(t *testing.T) {
-	client := newFakeMQTTClient()
-	client.subFunc = func(topic string, qos byte, callback mqtt.MessageHandler) mqtt.Token {
-		// Empty broker: subscription succeeds, but no messages arrive.
-		return &fakeToken{}
-	}
-
-	m := newTestMQTTSink(client, "homeassistant")
-	start := time.Now()
-	found, ok := m.enumerateRetainedConfigs()
-	elapsed := time.Since(start)
-
-	if !ok {
-		t.Fatal("enumerateRetainedConfigs should succeed on empty broker")
-	}
-	if len(found) != 0 {
-		t.Errorf("expected 0 topics, got %d", len(found))
-	}
-	// Verify that the empty broker deadline was reduced to ~1s (not 3s)
-	if elapsed > 2*time.Second {
-		t.Errorf("sweep on empty broker took too long: %v (want <= 1.5s)", elapsed)
-	}
-}
 
 func TestManufacturerHexDoesNotOverwriteASCII(t *testing.T) {
 	client := newFakeMQTTClient()
@@ -653,9 +552,9 @@ func TestDiscoveryIncludesAvailabilityAndExpiration(t *testing.T) {
 		t.Errorf("expire_after = %v, want 30", power["expire_after"])
 	}
 
-	if err := m.PublishBridgeUpdate(BridgeUpdate{
-		Metrics: pulse.Metrics{BatteryVoltage: 3.0},
-		Node:    &pulse.Node{Available: true},
+	if err := m.PublishBridgeUpdate(context.Background(), BridgeUpdate{
+		Metrics: pulse.Metrics{BatteryVoltage: ptr(3.0)},
+		Node:    &pulse.Node{Available: ptr(true)},
 	}); err != nil {
 		t.Fatalf("PublishBridgeUpdate: %v", err)
 	}
@@ -779,7 +678,7 @@ func TestNewMQTTSinkPublishesOnlineOnConnect(t *testing.T) {
 	}
 }
 
-func TestEnumerateRetainedConfigsRefusedSubscription(t *testing.T) {
+func TestRefusedSubscriptionStillPublishesDiagnostics(t *testing.T) {
 	port, _ := startTestBroker(t, 0x80)
 	m, err := NewMQTTSink("127.0.0.1", port, "test-client", "tibber/pulse", "homeassistant", 30, 180)
 	if err != nil {
@@ -787,8 +686,9 @@ func TestEnumerateRetainedConfigsRefusedSubscription(t *testing.T) {
 	}
 	defer m.Close()
 
-	if _, ok := m.enumerateRetainedConfigs(); ok {
-		t.Fatal("SUBACK 0x80 must report failure so the publish-only legacy cleanup runs")
+	m.SetBridgeHost("bridge.local")
+	if err := m.PublishBridgeUpdate(context.Background(), BridgeUpdate{}); err != nil {
+		t.Fatal("diagnostics must still publish when read-only discovery sweep is denied:", err)
 	}
 }
 
@@ -802,7 +702,7 @@ func TestSetExpireAfterReannounces(t *testing.T) {
 	if err := m.Publish(context.Background(), readings); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
-	if err := m.PublishBridgeUpdate(BridgeUpdate{Metrics: pulse.Metrics{BatteryVoltage: 3.0}}); err != nil {
+	if err := m.PublishBridgeUpdate(context.Background(), BridgeUpdate{Metrics: pulse.Metrics{BatteryVoltage: ptr(3.0)}}); err != nil {
 		t.Fatalf("PublishBridgeUpdate: %v", err)
 	}
 	m.SetExpireAfter(360, 360)
@@ -828,5 +728,160 @@ func TestSetExpireAfterReannounces(t *testing.T) {
 	}
 	if msg, ok := client.message(powerTopic); !ok || msg.payload != "" {
 		t.Errorf("old-serial config %s not retracted after SetExpireAfter: %+v", powerTopic, msg)
+	}
+}
+
+func TestRetainedCleanupAfterRestartAndLateReplay(t *testing.T) {
+	client := newFakeMQTTClient()
+	m := newTestMQTTSink(client, "homeassistant")
+	m.SetBridgeHost("pulse")
+	var deliver mqtt.MessageHandler
+	client.subFunc = func(_ string, _ byte, h mqtt.MessageHandler) mqtt.Token { deliver = h; return &fakeToken{} }
+	publish := func() {
+		t.Helper()
+		if err := m.Publish(context.Background(), []sml.Reading{{Name: "meter_serial", Raw: "LGZ-2"}, {Name: "power_total", Value: 9}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish()
+	if deliver == nil {
+		t.Fatal("no retained discovery subscription")
+	}
+	oldDev := discovery.Device{MeterSerial: "LGZ-1"}
+	spec := discovery.Sensors["power_total"]
+	oldTopic := discovery.ConfigTopic("homeassistant", "power_total", spec, oldDev)
+	config, _ := discovery.MarshalConfig(discovery.BuildConfig("power_total", spec, oldDev, "tibber/pulse/readings"))
+	deliver(client, &fakeMQTTMessage{topic: oldTopic, payload: config})
+	legacy := func(host, name string) string {
+		dev := discovery.LegacyBridgeDevice{Host: host}
+		topic := discovery.LegacyBridgeConfigTopic("homeassistant", name, "sensor", dev)
+		cfg, _ := json.Marshal(map[string]any{"unique_id": dev.Identifier() + "_" + name, "state_topic": "tibber/pulse/bridge/" + name, "device": map[string]any{"identifiers": []string{dev.Identifier()}}})
+		deliver(client, &fakeMQTTMessage{topic: topic, payload: cfg})
+		return topic
+	}
+	own := legacy("pulse", "rssi")
+	foreign := legacy("pulse-garage", "rssi")
+	publish()
+	for _, topic := range []string{oldTopic, own} {
+		if msg, ok := client.message(topic); !ok || !msg.retain || msg.payload != "" {
+			t.Errorf("%s missing retained tombstone", topic)
+		}
+	}
+	if _, ok := client.message(foreign); ok {
+		t.Errorf("deleted another bridge's config on %s", foreign)
+	}
+}
+
+type failTombstone struct {
+	*fakeMQTTClient
+	fail bool
+}
+
+func (c *failTombstone) Publish(topic string, qos byte, retain bool, payload any) mqtt.Token {
+	if s, ok := payload.(string); ok && s == "" && c.fail {
+		c.fail = false
+		return &fakeToken{err: io.ErrClosedPipe}
+	}
+	return c.fakeMQTTClient.Publish(topic, qos, retain, payload)
+}
+func TestMeterHandoverRetriesUnacknowledgedRetraction(t *testing.T) {
+	c := &failTombstone{fakeMQTTClient: newFakeMQTTClient()}
+	m := newTestMQTTSink(c.fakeMQTTClient, "homeassistant")
+	m.client = c
+	publish := func(id string) error {
+		return m.Publish(context.Background(), []sml.Reading{{Name: "server_id", Raw: id}, {Name: "power_total", Value: 1}})
+	}
+	if err := publish("aaa"); err != nil {
+		t.Fatal(err)
+	}
+	c.fail = true
+	if err := publish("bbb"); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("expected tombstone failure, got %v", err)
+	}
+	if err := publish("bbb"); err != nil {
+		t.Fatal(err)
+	}
+	if m.device.MeterSerial != "bbb" {
+		t.Fatalf("replacement non-FNN meter tracked as %q", m.device.MeterSerial)
+	}
+	topic := discovery.ConfigTopic("homeassistant", "power_total", discovery.Sensors["power_total"], discovery.Device{MeterSerial: "aaa"})
+	if msg, ok := c.message(topic); !ok || msg.payload != "" || !msg.retain {
+		t.Fatal("old config not retracted")
+	}
+	if msg, _ := c.message("tibber/pulse/readings"); !strings.Contains(msg.payload, `"meter_serial":"bbb"`) {
+		t.Fatalf("missing fallback identity on state: %s", msg.payload)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func TestStdoutErrorAndBoolean(t *testing.T) {
+	readings := []sml.Reading{{OBIS: "unknown", Bool: ptr(false)}}
+	if err := NewStdoutSink(failingWriter{}).Publish(context.Background(), readings); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	if err := NewStdoutSink(&b).Publish(context.Background(), readings); err != nil || !strings.Contains(b.String(), "false") {
+		t.Fatalf("output %q, err %v", b.String(), err)
+	}
+	if v := readingState(readings)["obis"].(map[string]any)["unknown"]; v != false {
+		t.Fatalf("MQTT boolean = %#v", v)
+	}
+}
+
+type pausedDiagnostic struct {
+	*fakeMQTTClient
+	started, resume chan struct{}
+	oldConfig       string
+}
+
+func (c *pausedDiagnostic) Publish(topic string, qos byte, retain bool, payload any) mqtt.Token {
+	if _, config := payload.([]byte); config && topic == c.oldConfig {
+		close(c.started)
+		<-c.resume
+	}
+	return c.fakeMQTTClient.Publish(topic, qos, retain, payload)
+}
+func TestMeterHandoverWaitsForDiagnosticPublish(t *testing.T) {
+	topic := "homeassistant/sensor/tibber_pulse_old_01_wifi_rssi/config"
+	c := &pausedDiagnostic{newFakeMQTTClient(), make(chan struct{}), make(chan struct{}), topic}
+	m := newTestMQTTSink(c.fakeMQTTClient, "homeassistant")
+	m.client = c
+	publish := func(id string) error {
+		return m.Publish(context.Background(), []sml.Reading{{Name: "meter_serial", Raw: id}, {Name: "power_total", Value: 1}})
+	}
+	if err := publish("OLD-01"); err != nil {
+		t.Fatal(err)
+	}
+	var status pulse.Status
+	status.WiFi.RSSI = ptr(-75)
+	done := make(chan error, 2)
+	go func() { done <- m.PublishBridgeUpdate(context.Background(), BridgeUpdate{Status: &status}) }()
+	<-c.started
+	go func() { done <- publish("NEW-02") }()
+	close(c.resume)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if msg, ok := c.message(topic); !ok || !msg.retain || msg.payload != "" {
+		t.Fatal("old diagnostic was resurrected")
+	}
+}
+func TestSplitTelegramIdentityAliases(t *testing.T) {
+	m := newTestMQTTSink(newFakeMQTTClient(), "homeassistant")
+	for _, readings := range [][]sml.Reading{
+		{{Name: "meter_serial", Raw: "LGZ-1"}, {Name: "server_id", Raw: "aabb"}},
+		{{Name: "device_id", Raw: "0101"}},
+		{{Name: "server_id", Raw: "aabb"}},
+	} {
+		if err := m.Publish(context.Background(), readings); err != nil {
+			t.Fatal(err)
+		}
+		if m.device.MeterSerial != "LGZ-1" {
+			t.Fatalf("split telegram changed identity to %s", m.device.MeterSerial)
+		}
 	}
 }

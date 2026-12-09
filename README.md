@@ -73,7 +73,7 @@ the front and a tiny **reset/pairing button** in a pinhole on the side
    currently `FALSE`).
 5. Set it to **`TRUE`** and click **Save** / **Apply**.
 6. While you're there, write down the **EUI** shown on the **Nodes** page
-   (16-hex-char string) — handy later for HA device naming.
+   (16-hex-char string) for identifying legacy bridge diagnostics.
 
 #### 4. Leave AP mode
 
@@ -190,20 +190,23 @@ helm install tibber-pulse-bot ./chart \
 Push automatically reconnects when the bridge drops the TCP socket (every
 30–60 s typical) — those events are silent unless you pass `-v`.
 
-Push also falls back to `poll` on its own when the bridge answers `/ws` with
-404, or when `/ws` connects but delivers no frame within the first 15 s while
-the HTTP data endpoint works. The log then shows `switching to poll mode`.
+An HTTP 404 on `/ws` selects polling immediately. If push delivers no usable
+meter telegram, the bot probes the HTTP data endpoint. At startup it waits up
+to 15 seconds (less with a shorter idle timeout). After the first usable
+telegram it waits for the configured idle timeout. Status traffic and repeated
+disconnects cannot postpone the probe. A timed fallback requires a decodable
+meter reading from HTTP. Set the idle timeout to zero to disable timed probes.
 
 ## CLI flags
 
 | Flag | Default | Description |
 |---|---|---|
-| `--pulse-host` | (required) | Bridge IP / hostname |
+| `--pulse-host` | (required) | Bridge IP / hostname for local HTTP and WebSocket access. Explicit TLS URLs are rejected. |
 | `--pulse-password` | `$TIBBER_PULSE_PASSWORD` | Bridge admin password |
 | `--pulse-node` | `1` | Bridge node id (node metrics & poll mode) |
 | `--mode` | `push` | `push` (WebSocket) or `poll` (HTTP) |
 | `--interval` | `10s` | Poll interval (poll mode, and push mode after its automatic fallback to poll; must be positive in poll mode, push falls back with `10s` if it is not) |
-| `--ws-idle-timeout` | `60s` | Reconnect WS if no message arrives |
+| `--ws-idle-timeout` | `60s` | Probe polling when no usable meter telegram arrives; zero disables timed probes |
 | `--reconnect-delay` | `100ms` | Delay before reconnecting after WS drop (100ms avoids dropped telegrams) |
 | `--mqtt-host` | (empty → stdout) | MQTT broker host |
 | `--mqtt-port` | `1883` | MQTT broker port |
@@ -250,6 +253,8 @@ Known OBIS values use these JSON field names:
 - `server_id` — raw 10-byte FNN server-ID as hex (OBIS 1-0:96.1.0*255)
 - `device_id` — equipment identifier (OBIS 1-0:0.0.9*255)
 
+The bot also reads a server ID supplied in the SML response header. Each complete telegram produces its own MQTT document, including when several arrive in one poll. Boolean OBIS values keep their JSON boolean type.
+
 Unknown OBIS codes remain available in the readings payload's nested `obis`
 object instead of creating arbitrary topics:
 
@@ -271,6 +276,8 @@ link, or WiFi problem:
 | `bridge_battery_voltage` | Pulse node supply voltage [V] |
 | `bridge_temperature` | Pulse node temperature [°C] |
 | `corrupt_readings` | Corrupt telegram counter |
+
+A missing diagnostic field represents an unknown value. Zero and false are valid measurements. The corrupt-reading counter requires a cumulative firmware counter.
 
 No per-value state topics are emitted. Home Assistant discovery still uses one
 retained config topic per entity, as required by HA, but every measurement
@@ -306,12 +313,18 @@ grid sources directly). When the MSB later enables the extended EDL40
 profile (per-phase power, voltage, current, frequency), those entities
 appear in HA automatically — the bot announces newly seen sensors on the fly.
 
-On the first diagnostics update after upgrading, the bot removes retained
-configs for the former separate Bridge device. A **`SUBSCRIBE` grant on
-`<ha-discovery-prefix>/+/+/config`** lets it enumerate and remove every legacy
-config. If the broker denies that subscription, it falls back to clearing the
-statically known legacy configs by name; an old dynamically named OTA entity
-may then need to be deleted manually in HA.
+When discovery is enabled, state documents include the identified meter's
+`meter_serial`. The discovery templates use this identity so that a replacement
+meter cannot feed the previous meter's history. A missing field is shown as
+unknown. Existing entity unique IDs remain stable.
+
+For automatic cleanup of older discovery configurations, grant the bot
+`SUBSCRIBE` on `<ha-discovery-prefix>/+/+/config` and permission to remove
+its own retained configurations. If enumeration is denied, manually remove
+retained configurations for the retired meter or legacy Bridge device from
+the broker. When upgrading and replacing a meter together, clear the retired
+meter's old configs first. Earlier templates accept a reading before the
+broker has finished replaying those configs for cleanup.
 
 ## Stdout output
 

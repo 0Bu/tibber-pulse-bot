@@ -11,10 +11,13 @@
 {{- if ne $pwCount 1 -}}
 {{- fail "supply the bridge password via exactly one of: pulse.password, pulse.sealedSecret.encryptedPassword, or pulse.existingSecret" -}}
 {{- end -}}
+{{- if not (has (toString .Values.replicaCount) (list "0" "1")) -}}
+{{- fail "replicaCount must be 0 or 1; concurrent publishers would share the meter and MQTT session" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "tibber-pulse-bot.fullname" . }}
+  name: {{ include "tibber-pulse-bot.fullname" . | quote }}
   labels:
     {{- include "tibber-pulse-bot.labels" . | nindent 4 }}
 spec:
@@ -37,29 +40,29 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
-        - name: {{ .Chart.Name }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+        - name: {{ .Chart.Name | quote }}
+          image: {{ printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy | quote }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           args:
-            - --pulse-host={{ .Values.pulse.host }}
-            - --pulse-node={{ .Values.pulse.node }}
-            - --mode={{ .Values.mode }}
-            - --interval={{ .Values.pollInterval }}
-            - --ws-idle-timeout={{ .Values.wsIdleTimeout }}
-            - --reconnect-delay={{ .Values.reconnectDelay }}
-            - --mqtt-host={{ .Values.mqtt.host }}
-            - --mqtt-port={{ .Values.mqtt.port }}
-            - --mqtt-topic={{ .Values.mqtt.topic }}
-            - --mqtt-client-id={{ .Values.mqtt.clientID }}
-            - --metrics-interval={{ .Values.metricsInterval }}
+            - {{ printf "--pulse-host=%v" .Values.pulse.host | quote }}
+            - {{ printf "--pulse-node=%v" .Values.pulse.node | quote }}
+            - {{ printf "--mode=%v" .Values.mode | quote }}
+            - {{ printf "--interval=%v" .Values.pollInterval | quote }}
+            - {{ printf "--ws-idle-timeout=%v" .Values.wsIdleTimeout | quote }}
+            - {{ printf "--reconnect-delay=%v" .Values.reconnectDelay | quote }}
+            - {{ printf "--mqtt-host=%v" .Values.mqtt.host | quote }}
+            - {{ printf "--mqtt-port=%v" .Values.mqtt.port | quote }}
+            - {{ printf "--mqtt-topic=%v" .Values.mqtt.topic | quote }}
+            - {{ printf "--mqtt-client-id=%s" (include "tibber-pulse-bot.clientID" .) | quote }}
+            - {{ printf "--metrics-interval=%v" .Values.metricsInterval | quote }}
             {{- if .Values.homeAssistant.discovery }}
             - --ha-discovery
-            - --ha-discovery-prefix={{ .Values.homeAssistant.discoveryPrefix }}
+            - {{ printf "--ha-discovery-prefix=%v" .Values.homeAssistant.discoveryPrefix | quote }}
             {{- end }}
             {{- if .Values.homeAssistant.expireAfter }}
-            - --expire-after={{ .Values.homeAssistant.expireAfter }}
+            - {{ printf "--expire-after=%v" .Values.homeAssistant.expireAfter | quote }}
             {{- end }}
             {{- if .Values.quiet }}
             - --quiet
@@ -71,8 +74,19 @@ spec:
             - name: TIBBER_PULSE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "tibber-pulse-bot.secretName" . }}
+                  name: {{ include "tibber-pulse-bot.secretName" . | quote }}
                   key: TIBBER_PULSE_PASSWORD
+            {{- if not .Values.pulse.existingSecret }}
+            # Wait for the matching Secret version, including asynchronous unsealing.
+            - name: TIBBER_PULSE_SECRET_REVISION
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "tibber-pulse-bot.secretName" . | quote }}
+                  key: {{ include "tibber-pulse-bot.rotationMarker" . | quote }}
+            {{- else if .Values.pulse.passwordRevision }}
+            - name: TIBBER_PULSE_SECRET_REVISION
+              value: {{ .Values.pulse.passwordRevision | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,19 +35,25 @@ func NewStdoutSink(w io.Writer) *StdoutSink { return &StdoutSink{w: w} }
 
 func (s *StdoutSink) Publish(_ context.Context, readings []sml.Reading) error {
 	ts := time.Now().Format(time.RFC3339)
-	fmt.Fprintf(s.w, "--- %s (%d readings) ---\n", ts, len(readings))
+	var block strings.Builder
+	fmt.Fprintf(&block, "--- %s (%d readings) ---\n", ts, len(readings))
 	for _, r := range readings {
 		name := r.Name
 		if name == "" {
 			name = r.OBIS
 		}
-		if r.Raw != "" {
-			fmt.Fprintf(s.w, "  %-22s %s = %s\n", name, r.OBIS, r.Raw)
+		if r.Bool != nil {
+			fmt.Fprintf(&block, "  %-22s %s = %t\n", name, r.OBIS, *r.Bool)
 			continue
 		}
-		fmt.Fprintf(s.w, "  %-22s %s = %.3f %s\n", name, r.OBIS, r.Value, r.Unit)
+		if r.Raw != "" {
+			fmt.Fprintf(&block, "  %-22s %s = %s\n", name, r.OBIS, r.Raw)
+			continue
+		}
+		fmt.Fprintf(&block, "  %-22s %s = %.3f %s\n", name, r.OBIS, r.Value, r.Unit)
 	}
-	return nil
+	_, err := io.WriteString(s.w, block.String())
+	return err
 }
 
 func (s *StdoutSink) Close() {}
@@ -165,7 +174,13 @@ type MQTTSink struct {
 	mu                     sync.Mutex
 	readingsDiscovered     map[string]bool
 	diagnosticsDiscovered  map[string]bool
-	legacyCleaned          map[string]bool
+	subscribed             bool
+	closed                 bool
+	onlinePending          bool
+	serverID, deviceID     string
+	replayMu               sync.Mutex
+	retained               map[string]retainedEntity
+	pending                map[string]retainedEntity
 	device                 discovery.Device
 	diagnostics            map[string]any
 	legacyEUI              string
@@ -181,21 +196,28 @@ func NewMQTTSink(host string, port int, clientID, topicPrefix, discoveryPrefix s
 		diagnosticsExpireAfter: diagnosticsExpireAfter,
 		readingsDiscovered:     map[string]bool{},
 		diagnosticsDiscovered:  map[string]bool{},
-		legacyCleaned:          map[string]bool{},
-		diagnostics:            map[string]any{},
+		onlinePending:          true,
 	}
 	opts := mqtt.NewClientOptions().
-		AddBroker(fmt.Sprintf("tcp://%s:%d", host, port)).
+		AddBroker("tcp://"+net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))).
 		SetClientID(clientID).
 		SetAutoReconnect(true).
 		SetConnectTimeout(10*time.Second).
+		SetWriteTimeout(publishTimeout).
 		SetCleanSession(true).
 		SetWill(availabilityTopic, "offline", 1, true).
 		SetOnConnectHandler(func(client mqtt.Client) {
 			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.closed {
+				return
+			}
 			m.markForReannounce()
-			m.mu.Unlock()
-			_ = m.publish(availabilityTopic, true, "online")
+			m.subscribed = false
+			m.onlinePending = true
+			if err := m.publishAvailability(context.Background()); err != nil {
+				log.Printf("mqtt availability: %v", err)
+			}
 		})
 
 	// Assign before Connect: paho starts the OnConnect goroutine before the
@@ -253,17 +275,42 @@ func (m *MQTTSink) markForReannounce() {
 	}
 }
 
-func (m *MQTTSink) Publish(_ context.Context, readings []sml.Reading) error {
+func (m *MQTTSink) Publish(ctx context.Context, readings []sml.Reading) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.publishAvailability(ctx); err != nil {
+		return err
+	}
+	state := readingState(readings)
 	if m.discoveryPrefix != "" {
-		if err := m.maybeAnnounceReadings(readings); err != nil {
+		if err := m.prepareDiscovery(ctx); err != nil {
 			return err
 		}
+		if err := m.updateMeter(ctx, state); err != nil {
+			return err
+		}
+		if err := m.clearStaleConfigs(ctx); err != nil {
+			return err
+		}
+		if m.device.MeterSerial != "" {
+			state["meter_serial"] = m.device.MeterSerial
+			if err := m.announceValues(ctx, state, discovery.Sensors, m.readingsDiscovered, "/readings", m.readingsExpireAfter); err != nil {
+				return err
+			}
+			if err := m.announceDiagnostics(ctx); err != nil {
+				return err
+			}
+		}
 	}
-	payload, err := json.Marshal(readingState(readings))
+	return m.publishState(ctx, "/readings", state)
+}
+
+func (m *MQTTSink) publishState(ctx context.Context, suffix string, state map[string]any) error {
+	payload, err := json.Marshal(state)
 	if err != nil {
-		return fmt.Errorf("mqtt: encode readings: %w", err)
+		return fmt.Errorf("mqtt: encode %s: %w", suffix, err)
 	}
-	return m.publish(m.prefix+"/readings", false, payload)
+	return m.publish(ctx, m.prefix+suffix, false, payload)
 }
 
 // readingState collapses one SML telegram into a single JSON document. Known
@@ -274,7 +321,9 @@ func readingState(readings []sml.Reading) map[string]any {
 	unknown := map[string]any{}
 	for _, r := range readings {
 		var value any = r.Value
-		if r.Raw != "" {
+		if r.Bool != nil {
+			value = *r.Bool
+		} else if r.Raw != "" {
 			value = r.Raw
 		}
 		if r.Name != "" {
@@ -294,83 +343,55 @@ func readingState(readings []sml.Reading) map[string]any {
 	return out
 }
 
-func (m *MQTTSink) maybeAnnounceReadings(readings []sml.Reading) error {
-	m.mu.Lock()
-	var fallbackSerial string
-	oldSerial := m.device.MeterSerial
-	for _, r := range readings {
-		switch r.Name {
-		case "meter_serial":
-			if r.Raw != "" {
-				m.device.MeterSerial = r.Raw
-			}
-		case "manufacturer":
-			if isCleanManufacturer(r.Raw) {
-				m.device.Manufacturer = r.Raw
-			}
-		case "server_id":
-			if fallbackSerial == "" && r.Raw != "" {
-				fallbackSerial = r.Raw
-			}
-		case "device_id":
-			if fallbackSerial == "" && r.Raw != "" {
-				fallbackSerial = r.Raw
-			}
+// Only commit the new identity after the broker has acknowledged every old
+// tombstone. Retrying after a partial handover is idempotent.
+func (m *MQTTSink) updateMeter(ctx context.Context, state map[string]any) error {
+	serial, _ := state["meter_serial"].(string)
+	server, _ := state["server_id"].(string)
+	device, _ := state["device_id"].(string)
+	if serial == "" {
+		switch {
+		case server != "" && server != m.serverID:
+			serial = server
+			// A device_id learned later may be an alias of the known server_id.
+		// Once learned, its change identifies a replacement even on a meter
+		// that never sends a server_id.
+		case server == "" && device != "" && device != m.deviceID && (m.device.MeterSerial == "" || m.deviceID != ""):
+			serial = device
+		default:
+			serial = m.device.MeterSerial
 		}
 	}
-	if m.device.MeterSerial == "" && fallbackSerial != "" {
-		m.device.MeterSerial = fallbackSerial
-	}
-	var retractTopics []string
-	if oldSerial != "" && oldSerial != m.device.MeterSerial {
-		oldDev := m.device
-		oldDev.MeterSerial = oldSerial
+	if serial != m.device.MeterSerial {
 		for name := range m.readingsDiscovered {
-			if spec, ok := discovery.Sensors[name]; ok {
-				retractTopics = append(retractTopics, discovery.ConfigTopic(m.discoveryPrefix, name, spec, oldDev))
+			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Sensors[name], m.device)
+			if err := m.publish(ctx, topic, true, ""); err != nil {
+				return err
 			}
+			delete(m.readingsDiscovered, name)
 		}
 		for name := range m.diagnosticsDiscovered {
-			if spec, ok := discovery.Diagnostics[name]; ok {
-				retractTopics = append(retractTopics, discovery.ConfigTopic(m.discoveryPrefix, name, spec, oldDev))
+			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Diagnostics[name], m.device)
+			if err := m.publish(ctx, topic, true, ""); err != nil {
+				return err
 			}
+			delete(m.diagnosticsDiscovered, name)
 		}
-		m.readingsDiscovered = map[string]bool{}
-		m.diagnosticsDiscovered = map[string]bool{}
+		m.device.MeterSerial = serial
+		m.device.Manufacturer = ""
+		m.serverID, m.deviceID = "", ""
 	}
-	dev := m.device
-	m.mu.Unlock()
-
-	for _, topic := range retractTopics {
-		_ = m.publish(topic, true, "")
+	if server != "" {
+		m.serverID = server
 	}
-
-	if dev.MeterSerial == "" {
-		return nil
+	if device != "" {
+		m.deviceID = device
 	}
-
-	for _, r := range readings {
-		spec, ok := discovery.Sensors[r.Name]
-		if !ok {
-			continue
-		}
-		m.mu.Lock()
-		seen := m.readingsDiscovered[r.Name]
-		if !seen {
-			m.readingsDiscovered[r.Name] = true
-		}
-		m.mu.Unlock()
-		if seen {
-			continue
-		}
-		if err := m.announce(r.Name, spec, dev, m.prefix+"/readings"); err != nil {
-			m.mu.Lock()
-			delete(m.readingsDiscovered, r.Name)
-			m.mu.Unlock()
-			return err
-		}
+	if name, ok := state["manufacturer"].(string); ok && isCleanManufacturer(name) && name != m.device.Manufacturer {
+		m.device.Manufacturer = name
+		m.markForReannounce()
 	}
-	return m.maybeAnnounceDiagnostics()
+	return nil
 }
 
 func isCleanManufacturer(s string) bool {
@@ -386,12 +407,16 @@ func isCleanManufacturer(s string) bool {
 }
 
 func (m *MQTTSink) Close() {
-	if m.client != nil {
-		if m.availabilityTopic != "" {
-			_ = m.publish(m.availabilityTopic, true, "offline")
-		}
-		m.client.Disconnect(500)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.client == nil {
+		return
 	}
+	m.closed = true
+	if err := m.publish(context.Background(), m.availabilityTopic, true, "offline"); err != nil {
+		log.Printf("mqtt availability: %v", err)
+	}
+	m.client.Disconnect(500)
 }
 
 // BridgeUpdate bundles the three bridge data sources used by the reduced
@@ -404,264 +429,120 @@ type BridgeUpdate struct {
 
 // PublishBridgeUpdate publishes the reduced bridge health document under one
 // diagnostics topic and groups its HA entities with the meter readings.
-func (m *MQTTSink) PublishBridgeUpdate(u BridgeUpdate) error {
-	values := diagnosticState(u)
+func (m *MQTTSink) PublishBridgeUpdate(ctx context.Context, u BridgeUpdate) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.device.BridgeHost == "" {
-		m.mu.Unlock()
 		return fmt.Errorf("bridge host not set")
 	}
+	if err := m.publishAvailability(ctx); err != nil {
+		return err
+	}
+	values := diagnosticState(u)
 	m.diagnostics = values
 	if u.Node != nil && u.Node.EUI != "" {
 		m.legacyEUI = u.Node.EUI
 	}
-	host, eui := m.device.BridgeHost, m.legacyEUI
-	m.mu.Unlock()
-
 	if m.discoveryPrefix != "" {
-		m.cleanupLegacyBridgeDiscovery(host, eui)
-		if err := m.maybeAnnounceDiagnostics(); err != nil {
+		if err := m.prepareDiscovery(ctx); err != nil {
 			return err
 		}
+		if err := m.clearStaleConfigs(ctx); err != nil {
+			return err
+		}
+		if m.device.MeterSerial != "" {
+			if err := m.announceDiagnostics(ctx); err != nil {
+				return err
+			}
+			values["meter_serial"] = m.device.MeterSerial
+		}
 	}
-	payload, err := json.Marshal(values)
-	if err != nil {
-		return fmt.Errorf("mqtt: encode diagnostics: %w", err)
-	}
-	return m.publish(m.prefix+"/diagnostics", false, payload)
+	return m.publishState(ctx, "/diagnostics", values)
 }
 
 func diagnosticState(u BridgeUpdate) map[string]any {
 	m := u.Metrics
-	out := map[string]any{
-		"bridge_battery_voltage": m.BatteryVoltage,
-		"bridge_temperature":     m.Temperature,
-		"meter_link_rssi":        m.AvgRSSI,
-		"corrupt_readings":       m.MeterCorruptCountRecv,
+	out := map[string]any{}
+	if m.BatteryVoltage != nil {
+		out["bridge_battery_voltage"] = *m.BatteryVoltage
+	}
+	if m.Temperature != nil {
+		out["bridge_temperature"] = *m.Temperature
+	}
+	if m.AvgRSSI != nil {
+		out["meter_link_rssi"] = *m.AvgRSSI
+	}
+	if m.MeterCorruptCountRecv != nil {
+		out["corrupt_readings"] = *m.MeterCorruptCountRecv
 	}
 	if n := u.Node; n != nil {
-		out["bridge_available"] = n.Available
-		out["last_data_age"] = float64(n.LastDataMS) / 1000.0
+		if n.Available != nil {
+			out["bridge_available"] = *n.Available
+		}
+		if n.LastDataMS != nil {
+			out["last_data_age"] = float64(*n.LastDataMS) / 1000
+		}
 	}
-	if s := u.Status; s != nil {
-		out["wifi_rssi"] = float64(s.WiFi.RSSI)
+	if s := u.Status; s != nil && s.WiFi.RSSI != nil {
+		out["wifi_rssi"] = *s.WiFi.RSSI
 	}
 	return out
 }
 
-func (m *MQTTSink) maybeAnnounceDiagnostics() error {
-	m.mu.Lock()
-	dev := m.device
-	values := make(map[string]any, len(m.diagnostics))
-	for k, v := range m.diagnostics {
-		values[k] = v
-	}
-	m.mu.Unlock()
-	if dev.MeterSerial == "" {
-		return nil
-	}
+func (m *MQTTSink) announceDiagnostics(ctx context.Context) error {
+	return m.announceValues(ctx, m.diagnostics, discovery.Diagnostics, m.diagnosticsDiscovered, "/diagnostics", m.diagnosticsExpireAfter)
+}
+
+func (m *MQTTSink) announceValues(ctx context.Context, values map[string]any, specs map[string]discovery.SensorSpec, announced map[string]bool, suffix string, expiry int) error {
 	for name := range values {
-		spec, ok := discovery.Diagnostics[name]
-		if !ok {
+		spec, ok := specs[name]
+		if !ok || announced[name] {
 			continue
 		}
-		m.mu.Lock()
-		seen := m.diagnosticsDiscovered[name]
-		if !seen {
-			m.diagnosticsDiscovered[name] = true
+		opts := discovery.EntityOptions{AvailabilityTopic: m.availabilityTopic, ExpireAfter: expiry}
+		topic := discovery.ConfigTopic(m.discoveryPrefix, name, spec, m.device)
+		payload, err := discovery.MarshalConfig(discovery.BuildConfig(name, spec, m.device, m.prefix+suffix, opts))
+		if err != nil {
+			return fmt.Errorf("mqtt: encode discovery %s: %w", name, err)
 		}
-		m.mu.Unlock()
-		if seen {
-			continue
-		}
-		if err := m.announce(name, spec, dev, m.prefix+"/diagnostics"); err != nil {
-			m.mu.Lock()
-			delete(m.diagnosticsDiscovered, name)
-			m.mu.Unlock()
+		if err = m.publish(ctx, topic, true, payload); err != nil {
 			return err
 		}
+		announced[name] = true
 	}
 	return nil
 }
 
-func (m *MQTTSink) announce(name string, spec discovery.SensorSpec, dev discovery.Device, stateTopic string) error {
-	topic := discovery.ConfigTopic(m.discoveryPrefix, name, spec, dev)
-	var opts discovery.EntityOptions
-	opts.AvailabilityTopic = m.availabilityTopic
-	m.mu.Lock()
-	if stateTopic == m.prefix+"/readings" {
-		opts.ExpireAfter = m.readingsExpireAfter
-	} else if stateTopic == m.prefix+"/diagnostics" {
-		opts.ExpireAfter = m.diagnosticsExpireAfter
+func (m *MQTTSink) publishAvailability(ctx context.Context) error {
+	if !m.onlinePending {
+		return nil
 	}
-	m.mu.Unlock()
-	payload, err := discovery.MarshalConfig(discovery.BuildConfig(name, spec, dev, stateTopic, opts))
-	if err != nil {
-		return fmt.Errorf("mqtt: encode discovery %s: %w", name, err)
+	if err := m.publish(ctx, m.availabilityTopic, true, "online"); err != nil {
+		return err
 	}
-	return m.publish(topic, true, payload)
-}
-
-func (m *MQTTSink) publish(topic string, retain bool, payload any) error {
-	t := m.client.Publish(topic, 0, retain, payload)
-	if !t.WaitTimeout(5 * time.Second) {
-		return fmt.Errorf("mqtt: publish timeout for %s", topic)
-	}
-	if err := t.Error(); err != nil {
-		return fmt.Errorf("mqtt: publish %s: %w", topic, err)
-	}
+	m.onlinePending = false
 	return nil
 }
 
-func (m *MQTTSink) cleanupLegacyBridgeDiscovery(host, eui string) {
-	devices := []discovery.LegacyBridgeDevice{{Host: host}}
-	if eui != "" {
-		devices = append(devices, discovery.LegacyBridgeDevice{Host: host, EUI: eui})
-	}
-	pending := make([]discovery.LegacyBridgeDevice, 0, len(devices))
-	m.mu.Lock()
-	for _, dev := range devices {
-		if !m.legacyCleaned[dev.Identifier()] {
-			pending = append(pending, dev)
-		}
-	}
-	m.mu.Unlock()
-	if len(pending) == 0 {
-		return
-	}
+const publishTimeout = 5 * time.Second
 
-	observed, ok := m.enumerateRetainedConfigs()
-	if ok {
-		for topic := range observed {
-			oid, valid := bridgeObjectID(topic, m.discoveryPrefix)
-			if !valid {
-				continue
-			}
-			for _, dev := range pending {
-				if strings.HasPrefix(oid, dev.Identifier()+"_") {
-					_ = m.client.Publish(topic, 0, true, "")
-					break
-				}
-			}
+func (m *MQTTSink) publish(ctx context.Context, topic string, retain bool, payload any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !m.client.IsConnectionOpen() {
+		return fmt.Errorf("mqtt: disconnected publishing %s", topic)
+	}
+	timeout, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	token := m.client.Publish(topic, 1, retain, payload)
+	select {
+	case <-token.Done():
+		if err := token.Error(); err != nil {
+			return fmt.Errorf("mqtt: publish %s: %w", topic, err)
 		}
-	} else {
-		for _, dev := range pending {
-			for name, component := range discovery.LegacyBridgeSensors {
-				topic := discovery.LegacyBridgeConfigTopic(m.discoveryPrefix, name, component, dev)
-				_ = m.client.Publish(topic, 0, true, "")
-			}
-		}
+		return nil
+	case <-timeout.Done():
+		return fmt.Errorf("mqtt: publish %s: %w", topic, timeout.Err())
 	}
-	m.mu.Lock()
-	for _, dev := range pending {
-		m.legacyCleaned[dev.Identifier()] = true
-	}
-	m.mu.Unlock()
-}
-
-// bridgeObjectID extracts the HA object_id from a discovery config topic of the
-// form <prefix>/<component>/<object_id>/config and reports whether it belongs
-// to a legacy bridge sensor. Meter configs and non-config topics are rejected.
-func bridgeObjectID(topic, discoveryPrefix string) (string, bool) {
-	if !strings.HasPrefix(topic, discoveryPrefix+"/") || !strings.HasSuffix(topic, "/config") {
-		return "", false
-	}
-	mid := topic[len(discoveryPrefix)+1 : len(topic)-len("/config")]
-	i := strings.LastIndex(mid, "/")
-	if i < 0 {
-		return "", false
-	}
-	oid := mid[i+1:]
-	if !strings.HasPrefix(oid, discovery.BridgePrefix) {
-		return "", false
-	}
-	return oid, true
-}
-
-// enumerateRetainedConfigs subscribes to the HA discovery config topics and
-// collects the non-empty bridge configs the broker replays from its retained
-// store. MQTT has no end-of-retained signal, so it collects until a short
-// quiet window elapses (hard-capped). The bool reports whether the SUBSCRIBE
-// succeeded; on failure the caller uses the publish-only legacy cleanup.
-func (m *MQTTSink) enumerateRetainedConfigs() (map[string]struct{}, bool) {
-	found := make(map[string]struct{})
-	var mu sync.Mutex
-	activity := make(chan struct{}, 1024)
-	filter := m.discoveryPrefix + "/+/+/config"
-	tok := m.client.Subscribe(filter, 0, func(_ mqtt.Client, msg mqtt.Message) {
-		if !msg.Retained() || len(msg.Payload()) == 0 {
-			return
-		}
-		if _, ok := bridgeObjectID(msg.Topic(), m.discoveryPrefix); ok {
-			mu.Lock()
-			found[msg.Topic()] = struct{}{}
-			mu.Unlock()
-		}
-		select {
-		case activity <- struct{}{}:
-		default:
-		}
-	})
-	if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil || subscribeRefused(tok, filter) {
-		m.client.Unsubscribe(filter)
-		return copyStringSet(&mu, found), false
-	}
-	deadline := time.After(1 * time.Second)
-	// Don't arm the short inter-message quiet window until the first retained
-	// config actually arrives: a loaded broker can take longer than the window
-	// to start replaying its retained store, and settling before then would
-	// return an empty set that the caller wrongly trusts as "nothing stale".
-	// Until first activity, only the hard deadline can end the sweep (a receive
-	// from a nil channel blocks forever).
-	var quiet *time.Timer
-	var quietC <-chan time.Time
-	for done := false; !done; {
-		select {
-		case <-activity:
-			if quiet == nil {
-				quiet = time.NewTimer(500 * time.Millisecond)
-				quietC = quiet.C
-			} else {
-				if !quiet.Stop() {
-					select {
-					case <-quiet.C:
-					default:
-					}
-				}
-				quiet.Reset(500 * time.Millisecond)
-			}
-		case <-quietC:
-			done = true
-		case <-deadline:
-			done = true
-		}
-	}
-	if quiet != nil {
-		quiet.Stop()
-	}
-	m.client.Unsubscribe(filter)
-	return copyStringSet(&mu, found), true
-}
-
-// subscribeRefused reports a SUBACK failure code (0x80, e.g. a broker ACL
-// denial). paho records it only in the token result, not as a token error.
-func subscribeRefused(tok mqtt.Token, filter string) bool {
-	st, ok := tok.(*mqtt.SubscribeToken)
-	if !ok {
-		return false
-	}
-	code, granted := st.Result()[filter]
-	return granted && code >= 0x80
-}
-
-// copyStringSet returns a snapshot of src taken under mu, so the caller never
-// touches the map the subscribe callback may still be writing to.
-func copyStringSet(mu *sync.Mutex, src map[string]struct{}) map[string]struct{} {
-	mu.Lock()
-	defer mu.Unlock()
-	out := make(map[string]struct{}, len(src))
-	for k := range src {
-		out[k] = struct{}{}
-	}
-	return out
 }
