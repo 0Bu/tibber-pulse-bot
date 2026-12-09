@@ -176,8 +176,8 @@ func TestStreamFramesStreamingAndIdleTimeout(t *testing.T) {
 			cancel() // End stream once frame received
 		})
 
-		if !errors.Is(err, context.Canceled) && err != nil && !errors.Is(err, ErrPeerClosed) {
-			t.Fatalf("unexpected StreamFrames error: %v", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected parent cancellation after first frame, got: %v", err)
 		}
 
 		select {
@@ -219,6 +219,63 @@ func TestStreamFramesStreamingAndIdleTimeout(t *testing.T) {
 			t.Errorf("IsPermanent should be false for ErrIdleTimeout")
 		}
 	})
+}
+
+func TestStreamFramesPeerCloseReasons(t *testing.T) {
+	for _, tc := range []struct {
+		code   websocket.StatusCode
+		reason string
+		idle   time.Duration
+	}{
+		{websocket.StatusInternalError, "upstream i/o timeout", 0},
+		{websocket.StatusInternalError, "context deadline exceeded", time.Second},
+		{websocket.StatusNormalClosure, "i/o timeout", time.Second},
+	} {
+		t.Run(tc.code.String()+"/"+tc.reason, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				_ = conn.Close(tc.code, tc.reason)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := NewClient(server.URL, "test", 1).StreamFrames(ctx, tc.idle, nil)
+			if tc.code == websocket.StatusNormalClosure {
+				if !errors.Is(err, ErrPeerClosed) {
+					t.Fatalf("normal closure with timeout in reason: %v", err)
+				}
+				return
+			}
+			var closed websocket.CloseError
+			if !errors.As(err, &closed) || closed.Code != tc.code || closed.Reason != tc.reason {
+				t.Fatalf("lost peer close status or reason: %v", err)
+			}
+		})
+	}
+}
+
+func TestStreamFramesParentDeadline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		_ = conn.Write(r.Context(), websocket.MessageText, []byte("<topic:test>ready"))
+		<-conn.CloseRead(r.Context()).Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	var received bool
+	err := NewClient(server.URL, "test", 1).StreamFrames(ctx, time.Hour, func(WSFrame) { received = true })
+	if !received || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("received=%t, want parent deadline during read, got %v", received, err)
+	}
 }
 
 func TestWSHandshakeBounded(t *testing.T) {

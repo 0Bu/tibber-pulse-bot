@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -613,5 +614,90 @@ func TestFetchTelegramsReplacesCachedUnusableRoute(t *testing.T) {
 	}
 	if modernHits.Load() != 2 || legacyHits.Load() != 2 {
 		t.Errorf("modern requests=%d, legacy requests=%d; want 2 each", modernHits.Load(), legacyHits.Load())
+	}
+}
+
+func TestFetchTelegramsSkipsInvalidHTTPBody(t *testing.T) {
+	telegram := testTelegram(t)
+	for _, tc := range []struct {
+		name string
+		send func(http.ResponseWriter)
+	}{
+		{"incomplete", func(w http.ResponseWriter) {
+			// Even complete frames in a truncated HTTP batch must not be emitted twice.
+			w.Header().Set("Content-Length", strconv.Itoa(len(telegram)+1))
+			_, _ = w.Write(telegram)
+		}},
+		{"oversized", func(w http.ResponseWriter) {
+			_, _ = io.WriteString(w, strings.Repeat("x", maxBridgeResponse+1))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var modernHits, legacyHits atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/node_data.json" {
+					modernHits.Add(1)
+					tc.send(w)
+					return
+				}
+				legacyHits.Add(1)
+				_, _ = w.Write(bytes.Repeat(telegram, 2))
+			}))
+			defer s.Close()
+			c := NewClient(s.URL, "test", 1)
+			for range 2 {
+				frames, err := c.FetchTelegrams(t.Context())
+				if err != nil || len(frames) != 2 {
+					t.Fatalf("got %d frames, error %v", len(frames), err)
+				}
+			}
+			if modernHits.Load() != 1 || legacyHits.Load() != 2 {
+				t.Fatalf("requests modern=%d legacy=%d", modernHits.Load(), legacyHits.Load())
+			}
+		})
+	}
+}
+
+func TestFetchTelegramsCanceledBody(t *testing.T) {
+	started := make(chan struct{})
+	var legacyHits atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/node_data.json" {
+			legacyHits.Add(1)
+			return
+		}
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer s.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { <-started; cancel() }()
+	_, err := NewClient(s.URL, "test", 1).FetchTelegrams(ctx)
+	if !errors.Is(err, context.Canceled) || legacyHits.Load() != 0 {
+		t.Fatalf("got error %v, legacy requests %d", err, legacyHits.Load())
+	}
+}
+
+func TestFetchTelegramsStopsAtHTTPError(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var requests atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(status)
+			}))
+			defer s.Close()
+			_, err := NewClient(s.URL, "test", 1).FetchTelegrams(t.Context())
+			if err == nil || requests.Load() != 1 {
+				t.Fatalf("got error %v and %d requests", err, requests.Load())
+			}
+			if status != http.StatusInternalServerError && !errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("got %v, want authentication error", err)
+			}
+		})
 	}
 }

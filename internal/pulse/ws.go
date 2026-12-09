@@ -93,10 +93,12 @@ func (c *Client) StreamFrames(ctx context.Context, idleTimeout time.Duration, on
 			cancel()
 		}
 		if err != nil {
-			if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-				return ctx.Err()
+			if cause := ctx.Err(); cause != nil {
+				return cause
 			}
-			if (errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "i/o timeout")) && ctx.Err() == nil {
+			// A peer may describe an upstream timeout in its close reason.
+			// Only the deadline of our own read is an idle timeout.
+			if idleTimeout > 0 && readCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
 				return ErrIdleTimeout
 			}
 			if isPeerClose(err) {

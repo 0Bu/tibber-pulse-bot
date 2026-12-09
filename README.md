@@ -196,10 +196,10 @@ to 15 seconds (less with a shorter idle timeout). After the first usable
 telegram it waits for the configured idle timeout. Status traffic and repeated
 disconnects cannot postpone the probe. A timed fallback requires a decodable
 meter reading from HTTP. In both polling and timed probes, the bot caches a
-data endpoint only after decoding meter readings. If that endpoint later
-returns an error document or a damaged telegram with no usable readings,
-the bot tries the other endpoint. Set the idle timeout to zero to disable
-timed probes.
+data endpoint only after decoding meter readings. If an HTTP 200 response
+ends before the full body arrives, exceeds the size limit, or contains no
+decodable readings, the bot tries the other endpoint. Set the idle timeout
+to zero to disable timed probes.
 
 ## CLI flags
 
