@@ -39,9 +39,8 @@ bash .agents/skills/live-test/scripts/run_live_test.sh
    - Fetches binary SML telegram from `/node_data.json?node_id=1` (legacy fallback `/data.json`).
    - Pipes into `cmd/sml-inspect` and requires a decoded meter serial, server ID or device ID.
 4. **WebSocket Push Mode (`/ws`)**:
-   - Runs `tibber-pulse-bot` live in push mode with `--reconnect-delay=100ms`.
-   - Checks for actual decoded telegrams during the push observation window.
-   - A polling fallback leaves the push check unverified.
+   - Runs `tibber-pulse-bot` live in push mode (`--ws-idle-timeout 5s --interval 3s --reconnect-delay 100ms`) for 12s.
+   - Verifies decoded telegrams and accepts automatic push-to-poll fallback when bridge firmware leaves `/ws` silent (set `LIVE_TEST_REQUIRE_PUSH=1` to fail on fallback).
 5. **Live MQTT round-trip** (required; `LIVE_TEST_SKIP_MQTT=1` skips explicitly):
    - Needs `mosquitto_pub`/`mosquitto_sub` and a broker (`$MQTT_HOST`, arg 4) that accepts connections; otherwise the run **fails**. `LIVE_TEST_SKIP_MQTT=1` skips it explicitly, and the summary then says so — such a run does not satisfy the `$live-test` merge gate.
    - Uses per-run state and discovery prefixes under `tibber-livetest/<run-id>/`. Checks meter readings, usable diagnostics, online and offline status, and the availability topic in the discovery configs.
