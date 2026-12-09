@@ -38,8 +38,6 @@ func (m *MQTTSink) prepareDiscovery(ctx context.Context) error {
 	filter := m.discoveryPrefix + "/+/+/config"
 	timeout, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
-	wake := make(chan struct{}, 1)
-	m.replayWake = wake
 	token := m.client.Subscribe(filter, 1, func(_ mqtt.Client, msg mqtt.Message) {
 		if !msg.Retained() {
 			return
@@ -54,10 +52,6 @@ func (m *MQTTSink) prepareDiscovery(ctx context.Context) error {
 			m.retained = make(map[string]retainedEntity)
 		}
 		m.retained[msg.Topic()] = entity
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
 	})
 	select {
 	case <-timeout.Done():
@@ -156,77 +150,66 @@ func (m *MQTTSink) setAwaitingAlias(reason string) {
 	}
 }
 
-// A SUBACK grants the subscription; retained messages can follow it. Hold
-// the first raw-identity update briefly for positive evidence, while keeping
-// the subscription after the deadline so slow replay can still reconcile.
+// MQTT has no end-of-replay marker. A second retained config can contradict
+// an apparent match at any point in the startup window.
 func (m *MQTTSink) recoverDiscoveryIdentity(ctx context.Context, state map[string]any) error {
-	m.collectRetained()
-	var recovered bool
 	if !m.replayChecked && m.rawIdentity() {
-		m.replayChecked = true
 		if !m.replayDenied && m.initialReplayWait > 0 {
-			settleWait := m.replaySettleWait
-			if settleWait <= 0 {
-				settleWait = min(50*time.Millisecond, m.initialReplayWait)
-			}
 			deadline := time.NewTimer(m.initialReplayWait)
 			defer deadline.Stop()
-			var settle *time.Timer
-			var settleC <-chan time.Time
-			defer func() {
-				if settle != nil {
-					settle.Stop()
-				}
-			}()
-			armSettle := func() {
-				if settle == nil {
-					settle = time.NewTimer(settleWait)
-				} else {
-					if !settle.Stop() {
-						select {
-						case <-settle.C:
-						default:
-						}
-					}
-					settle.Reset(settleWait)
-				}
-				settleC = settle.C
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-deadline.C:
 			}
-			if len(m.history) > 0 {
-				armSettle()
-			}
-		wait:
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-deadline.C:
-					m.collectRetained()
-					recovered = m.restoreIdentity()
-					break wait
-				case <-settleC:
-					settleC = nil
-					m.collectRetained()
-					recovered = m.restoreIdentity()
-					if recovered || m.awaitingAlias {
-						break wait
-					}
-				case <-m.replayWake:
-					m.collectRetained()
-					armSettle()
-				}
-			}
-		} else {
-			recovered = m.restoreIdentity()
 		}
-	} else {
-		recovered = m.restoreIdentity()
+		m.replayChecked = true
 	}
-	if recovered && m.identityUncertain {
+	m.collectRetained()
+	if m.restoreIdentity() && m.identityUncertain {
 		// Late replay may corroborate a raw ID in this telegram.
 		m.observeMeter(state)
 	}
 	return nil
+}
+
+type ownerEvidence struct {
+	matched, contradicted bool
+	unlinked, collides    bool
+	untypedAlias          bool
+}
+
+func (e ownerEvidence) corroborated() bool {
+	return !e.contradicted && (e.matched || e.untypedAlias)
+}
+
+// A meter can have both old singleton and newer pair configs. Consider them
+// together when selecting a history and when deciding whether to retract it.
+func (m *MQTTSink) historyEvidence() map[string]ownerEvidence {
+	if !m.rawIdentity() {
+		return nil
+	}
+	owners := map[string]ownerEvidence{}
+	for _, e := range m.history {
+		if e.legacy || e.serial == m.retiredSerial {
+			continue
+		}
+		v := owners[e.serial]
+		literal := e.serial == m.wireIDs.serverID || e.serial == m.wireIDs.deviceID
+		if e.meterIDs == (meterIDs{}) {
+			v.untypedAlias = v.untypedAlias || literal
+		} else {
+			matches, conflicts := e.compare(m.wireIDs)
+			v.matched = v.matched || matches
+			v.contradicted = v.contradicted || conflicts
+			if !matches && !conflicts {
+				v.unlinked = v.unlinked || m.sameBridge(e)
+				v.collides = v.collides || literal || e.serial == m.device.MeterSerial
+			}
+		}
+		owners[e.serial] = v
+	}
+	return owners
 }
 
 // A retained typed key is stronger than an untyped 1.0.52 serial. Multiple
@@ -239,22 +222,12 @@ func (m *MQTTSink) restoreIdentity() bool {
 		return false
 	}
 	blocked := map[string]bool{}
-	for _, e := range m.history {
-		if e.legacy || e.serial == m.retiredSerial {
-			continue
+	for serial, owner := range m.historyEvidence() {
+		if owner.unlinked && !owner.matched && !owner.contradicted {
+			m.setAwaitingAlias("retained meter and current telegram have no comparable ID; waiting for another identifier")
+			return false
 		}
-		typed := e.meterIDs != (meterIDs{})
-		matches, conflicts := e.compare(m.wireIDs)
-		if conflicts {
-			blocked[e.serial] = true
-			continue
-		}
-		if typed && !matches {
-			// Same literal key in unrelated ID namespaces is insufficient.
-			if e.serial == m.device.MeterSerial || e.serial == m.wireIDs.serverID || e.serial == m.wireIDs.deviceID {
-				blocked[e.serial] = true
-			}
-		}
+		blocked[serial] = owner.contradicted || (owner.collides && !owner.matched)
 	}
 	var best retainedEntity
 	bestRank := 0
@@ -319,22 +292,6 @@ func (m *MQTTSink) restoreIdentity() bool {
 	return true
 }
 
-func (m *MQTTSink) corroboratedHistory(serial string) bool {
-	if !m.rawIdentity() || serial == "" || serial == m.retiredSerial {
-		return false
-	}
-	for _, e := range m.history {
-		if e.legacy || e.serial != serial {
-			continue
-		}
-		match, conflict := e.compare(m.wireIDs)
-		if match && !conflict || (e.meterIDs == (meterIDs{}) && (serial == m.wireIDs.serverID || serial == m.wireIDs.deviceID)) {
-			return true
-		}
-	}
-	return false
-}
-
 func (m *MQTTSink) sameBridge(e retainedEntity) bool {
 	if e.bridgeURL == "" {
 		return true
@@ -351,6 +308,8 @@ func (m *MQTTSink) sameBridge(e retainedEntity) bool {
 }
 
 func (m *MQTTSink) clearStaleConfigs(ctx context.Context) error {
+	owners := m.historyEvidence()
+	var retracted []string
 	hostID := (discovery.LegacyBridgeDevice{Host: m.device.BridgeHost}).Identifier()
 	euiID := (discovery.LegacyBridgeDevice{EUI: m.legacyEUI}).Identifier()
 	for topic, entity := range m.pending {
@@ -383,22 +342,24 @@ func (m *MQTTSink) clearStaleConfigs(ctx context.Context) error {
 			continue
 		}
 		if !entity.legacy && entity.serial != m.retiredSerial && m.rawIdentity() {
-			if m.corroboratedHistory(entity.serial) {
+			if owners[entity.serial].corroborated() {
 				// This is another corroborated history of the same meter.
 				delete(m.pending, topic)
 				continue
 			}
-			if m.serverID == "" || m.deviceID == "" {
-				// An untyped 1.0.52 config might be the still-unseen alias.
-				// Keep it for reconsideration when the meter sends both fields.
-				if entity.meterIDs == (meterIDs{}) {
-					continue
-				}
+			if !owners[entity.serial].contradicted && (m.wireIDs.serverID == "" || m.wireIDs.deviceID == "") {
+				// A legacy key or a typed singleton could be the unseen alias.
+				continue
 			}
 		}
 		if err := m.publish(ctx, topic, true, ""); err != nil {
 			return err
 		}
+		retracted = append(retracted, topic)
+	}
+	// Keep the evidence for the entire batch if a later tombstone needs a
+	// retry. An already acknowledged tombstone is safe to send again.
+	for _, topic := range retracted {
 		delete(m.pending, topic)
 		delete(m.history, topic)
 	}

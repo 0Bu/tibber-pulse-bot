@@ -111,6 +111,152 @@ func TestLateReplayAndLateAliasConfirmation(t *testing.T) {
 	retainedPower(t, c, "0202")
 }
 
+func TestColdRestartWithUnlinkedTypedIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		old       meterIDs
+		start     meterIDs
+		confirmed meterIDs
+		want      string
+	}{
+		{"old device", meterIDs{deviceID: "0202"}, meterIDs{serverID: "0101"}, meterIDs{"0101", "0202"}, "0202"},
+		{"old server", meterIDs{serverID: "0101"}, meterIDs{deviceID: "0202"}, meterIDs{"0101", "0202"}, "0101"},
+		{"device replaced", meterIDs{deviceID: "0202"}, meterIDs{serverID: "0101"}, meterIDs{"0101", "0404"}, "0101"},
+		{"server replaced", meterIDs{serverID: "0101"}, meterIDs{deviceID: "0202"}, meterIDs{"0303", "0202"}, "0202"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := newFakeMQTTClient()
+			m := newTestMQTTSink(first, "homeassistant")
+			old := publishMeterIDs(t, m, first, tc.old.serverID, tc.old.deviceID).(string)
+			history := retainedPower(t, first, old)
+			c := newFakeMQTTClient()
+			m = newTestMQTTSink(c, "homeassistant")
+			replayConfigs(c, history)
+
+			for _, ids := range []meterIDs{tc.start, {}} {
+				if id := publishMeterIDs(t, m, c, ids.serverID, ids.deviceID); id != nil {
+					t.Fatalf("unverified reading attributed to %v", id)
+				}
+			}
+			if err := m.PublishBridgeUpdate(t.Context(), BridgeUpdate{}); err != nil {
+				t.Fatal(err)
+			}
+			if id := publishedState(t, c, "tibber/pulse/diagnostics")["meter_serial"]; id != nil {
+				t.Fatalf("unverified diagnostics attributed to %v", id)
+			}
+			for _, serial := range []string{old, tc.start.serverID, tc.start.deviceID} {
+				if serial != "" {
+					if msg, ok := c.message(powerConfig(serial)); ok {
+						t.Fatalf("changed config before corroboration: %#v", msg)
+					}
+				}
+			}
+
+			if id := publishMeterIDs(t, m, c, tc.confirmed.serverID, tc.confirmed.deviceID); id != tc.want {
+				t.Fatalf("confirmed meter published as %v, want %s", id, tc.want)
+			}
+			retainedPower(t, c, tc.want)
+			if tc.want != old {
+				if msg, ok := c.message(history.topic); !ok || !msg.retain || msg.payload != "" {
+					t.Fatalf("did not retract confirmed predecessor: %#v", msg)
+				}
+			}
+		})
+	}
+}
+
+func TestColdRestartResolvesNextComparableSingleton(t *testing.T) {
+	for _, next := range []string{"0101", "0303"} {
+		t.Run(next, func(t *testing.T) {
+			first := newFakeMQTTClient()
+			m := newTestMQTTSink(first, "homeassistant")
+			publishMeterIDs(t, m, first, "0101", "")
+			old := retainedPower(t, first, "0101")
+			c := newFakeMQTTClient()
+			m = newTestMQTTSink(c, "homeassistant")
+			replayConfigs(c, old)
+			if id := publishMeterIDs(t, m, c, "", "0202"); id != nil {
+				t.Fatal("attributed an unlinked device ID", id)
+			}
+			if id := publishMeterIDs(t, m, c, next, ""); id != next {
+				t.Fatal("lost the now comparable server ID", id)
+			}
+			cfg := retainedPower(t, c, next)
+			owner, ok := m.retainedOwner(cfg.topic, cfg.payload)
+			if !ok || owner.meterIDs != (meterIDs{serverID: next}) {
+				t.Fatalf("linked identifiers never observed together: %+v", owner)
+			}
+			if next != "0101" {
+				if msg, ok := c.message(old.topic); !ok || !msg.retain || msg.payload != "" {
+					t.Fatalf("did not retract confirmed predecessor: %#v", msg)
+				}
+			}
+		})
+	}
+}
+
+func TestCompetingPairAndTypedSingleton(t *testing.T) {
+	first := newFakeMQTTClient()
+	m := newTestMQTTSink(first, "homeassistant")
+	publishMeterIDs(t, m, first, "0101", "0202")
+	pair := retainedPower(t, first, "0101")
+	second := newFakeMQTTClient()
+	m = newTestMQTTSink(second, "homeassistant")
+	publishMeterIDs(t, m, second, "0303", "")
+	single := retainedPower(t, second, "0303")
+	c := newFakeMQTTClient()
+	m = newTestMQTTSink(c, "homeassistant")
+	replayConfigs(c, pair, single)
+	if id := publishMeterIDs(t, m, c, "", "0202"); id != nil {
+		t.Fatal("assigned a device ID before the other owner's device ID was known", id)
+	}
+	for _, cfg := range []*fakeMQTTMessage{pair, single} {
+		if msg, ok := c.message(cfg.topic); ok {
+			t.Fatalf("changed potential owner's config: %#v", msg)
+		}
+	}
+	if id := publishMeterIDs(t, m, c, "0303", "0202"); id != "0303" {
+		t.Fatal("lost the now confirmed meter", id)
+	}
+}
+
+func TestPairResolvesOlderSingletonOfSameOwner(t *testing.T) {
+	first := newFakeMQTTClient()
+	m := newTestMQTTSink(first, "homeassistant")
+	publishMeterIDs(t, m, first, "", "0202")
+	single := retainedPower(t, first, "0202")
+	err := m.Publish(t.Context(), []sml.Reading{
+		{Name: "server_id", Raw: "0101"}, {Name: "device_id", Raw: "0202"}, {Name: "energy_import_total", Value: 12},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic := discovery.ConfigTopic("homeassistant", "energy_import_total", discovery.Sensors["energy_import_total"], discovery.Device{MeterSerial: "0202"})
+	pair, ok := first.message(topic)
+	if !ok {
+		t.Fatal("missing paired history")
+	}
+	paired := &fakeMQTTMessage{topic: topic, payload: []byte(pair.payload)}
+	c := newFakeMQTTClient()
+	m = newTestMQTTSink(c, "homeassistant")
+	replayConfigs(c, single, paired)
+	if id := publishMeterIDs(t, m, c, "0101", ""); id != "0202" {
+		t.Fatal("failed to restore a confirmed identity with an older singleton", id)
+	}
+
+	c = newFakeMQTTClient()
+	m = newTestMQTTSink(c, "homeassistant")
+	replayConfigs(c, single, paired)
+	if id := publishMeterIDs(t, m, c, "0303", ""); id != "0303" {
+		t.Fatal("failed to distinguish a replacement by its server ID", id)
+	}
+	for _, cfg := range []*fakeMQTTMessage{single, paired} {
+		if msg, ok := c.message(cfg.topic); !ok || !msg.retain || msg.payload != "" {
+			t.Fatalf("left a superseded config for the same owner: %#v", msg)
+		}
+	}
+}
+
 func TestCompetingHistoricalPairsRequireAnotherID(t *testing.T) {
 	var history []*fakeMQTTMessage
 	for _, server := range []string{"0101", "0303"} {
@@ -232,10 +378,9 @@ func TestCompetingHistoricalPairsAsyncReplay(t *testing.T) {
 	c := newFakeMQTTClient()
 	m := newTestMQTTSink(c, "homeassistant")
 	m.initialReplayWait = time.Second
-	m.replaySettleWait = 50 * time.Millisecond
 	c.subFunc = func(_ string, _ byte, h mqtt.MessageHandler) mqtt.Token {
 		time.AfterFunc(5*time.Millisecond, func() { h(c, history[0]) })
-		time.AfterFunc(15*time.Millisecond, func() { h(c, history[1]) })
+		time.AfterFunc(450*time.Millisecond, func() { h(c, history[1]) })
 		return &fakeToken{}
 	}
 	if id := publishMeterIDs(t, m, c, "", "0202"); id != nil {
