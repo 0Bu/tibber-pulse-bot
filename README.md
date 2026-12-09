@@ -354,9 +354,13 @@ old discovery configs before publishing readings under the new serial.
 
 For automatic cleanup of older discovery configurations, grant the bot
 `SUBSCRIBE` on `<ha-discovery-prefix>/+/+/config` and permission to remove
-its own retained configurations. If enumeration is denied, manually remove
-retained configurations for the retired meter or legacy Bridge device from
-the broker. When upgrading and replacing a meter together, clear the retired
+its own retained configurations. The bot also uses those configs to recover
+the existing Home Assistant identity of a meter with separate raw server and
+device IDs. At startup it waits up to one second for matching retained
+evidence before choosing a fallback ID and continues checking late arrivals.
+If the broker denies read access, a restart can give such a meter a new HA
+entity, and retired meter or legacy Bridge configs need manual removal.
+When upgrading and replacing a meter together, clear the retired
 meter's old configs first. Earlier templates accept a reading before the
 broker has finished replaying those configs for cleanup.
 

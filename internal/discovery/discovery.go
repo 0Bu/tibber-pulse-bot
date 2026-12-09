@@ -74,6 +74,9 @@ type Device struct {
 	MeterSerial  string // e.g. "LGZ-81199038" — used as device identifier
 	Manufacturer string // raw 3-letter mfg code (e.g. "LGZ")
 	BridgeHost   string // used for the bridge configuration link
+	// MeterIDLink records the typed raw IDs behind a fallback identity. A
+	// single additional identifier preserves their association across restarts.
+	MeterIDLink string
 }
 
 // Config is the JSON payload we publish to
@@ -96,6 +99,9 @@ func BuildConfig(name string, spec SensorSpec, dev Device, stateTopic string, op
 		"name":         "Tibber Pulse " + dev.MeterSerial,
 		"manufacturer": manufacturerName(dev.Manufacturer),
 		"model":        "SML 1.04 meter",
+	}
+	if dev.MeterIDLink != "" {
+		device["identifiers"] = []string{dev.MeterSerial, dev.MeterIDLink}
 	}
 	if dev.BridgeHost != "" {
 		device["configuration_url"] = "http://" + dev.BridgeHost + "/"
