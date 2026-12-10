@@ -89,11 +89,15 @@ func TestValidChecksumOverlappingNextStart(t *testing.T) {
 	if another[len(another)-1] != 0x1b {
 		t.Fatal("second overlapping checksum fixture must end in 1b")
 	}
-	// A good list response followed by a malformed message still provides
-	// readings, just as it would outside an overlap.
-	partial := append(bytes.Clone(second[:len(second)-8]), 0x61, 0, 0, 0)
-	partial = append(partial, second[len(second)-8:]...)
+	// A damaged CloseResponse follows the good GetListResponse. Its correct
+	// checksum would be 39b3. The 20-byte message leaves the padding unchanged.
+	badClose := []byte{0x76, 5, 0, 0, 0, 2, 0x62, 0, 0x62, 0, 0x72, 0x63, 2, 1, 0x71, 1, 0x63, 0x39, 0xb2, 0}
+	padStart := len(second) - 8 - int(second[len(second)-3])
+	partial := bytes.Join([][]byte{second[:padStart], badClose, second[padStart:]}, nil)
 	binary.BigEndian.PutUint16(partial[len(partial)-2:], gosml.Crc16Calculate(partial, len(partial)-2))
+	badList := bytes.Clone(second)
+	badList[padStart-2] ^= 1
+	binary.BigEndian.PutUint16(badList[len(badList)-2:], gosml.Crc16Calculate(badList, len(badList)-2))
 	shortStart := second[1:12]
 	for _, test := range []struct {
 		name  string
@@ -106,11 +110,16 @@ func TestValidChecksumOverlappingNextStart(t *testing.T) {
 		{"successive checksum overlaps", [][]byte{first[:len(first)-1], another, shortStart}, []float64{127}},
 		{"later frame recovered from inside torn successor", [][]byte{first, second[1 : len(second)-4], third}, []float64{-46, 3}},
 		{"usable message before a malformed message in successor", [][]byte{first[:len(first)-1], partial}, []float64{2}},
+		{"recovered readings before a damaged close", [][]byte{first[:len(first)-4], partial}, []float64{2}},
+		{"independent first and recovered readings before a damaged close", [][]byte{first, second[1 : len(second)-4], partial}, []float64{-46, 2}},
+		{"two torn frames before a damaged list", [][]byte{first[:len(first)-4], partial[:len(partial)-4], badList}, nil},
+		{"independent first before a torn frame and damaged list", [][]byte{first, partial[1 : len(partial)-4], badList}, []float64{-46}},
 		{"two full frames", [][]byte{first, second}, []float64{-46, 2}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			frames, err := ParseTelegrams(bytes.Join(test.parts, nil))
-			if err != nil || len(frames) != len(test.want) {
+			wantErr := len(test.want) == 0
+			if (err != nil) != wantErr || len(frames) != len(test.want) {
 				t.Fatalf("got %d frames, want %d, error %v", len(frames), len(test.want), err)
 			}
 			for i, want := range test.want {
