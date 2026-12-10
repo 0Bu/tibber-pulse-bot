@@ -110,7 +110,7 @@ Run the published image, pinned by digest (kept current by Renovate):
 ```bash
 docker run --rm \
   -e TIBBER_PULSE_PASSWORD=XXXX-XXXX \
-  ghcr.io/0bu/tibber-pulse-bot:1.0.55@sha256:dae38fb5109cc587fc3db51a47c6b8e79f3090fa6a7bcc7a84784e8377f0cbc6 \
+  ghcr.io/0bu/tibber-pulse-bot:1.0.56@sha256:b558541bf068e79fbc89c80756823937713a7073ae295b49737b3f74f6a97674 \
   --pulse-host 192.168.107.118 \
   --mqtt-host 192.168.1.27
 ```
