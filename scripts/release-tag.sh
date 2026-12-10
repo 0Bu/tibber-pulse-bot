@@ -42,7 +42,7 @@ if [[ -z "$tag" ]]; then
     exit 1
   fi
   if [[ "$commit" != "$main" ]]; then
-    changed=$("$compare_inputs" "$baseline" "$main")
+    changed=$("$compare_inputs" "$baseline" "$commit" "$main")
     if [[ "$changed" == false ]]; then
       echo "Skipping $commit: main has restored the released image inputs." >&2
       exit 0

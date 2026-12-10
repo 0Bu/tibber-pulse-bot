@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -756,6 +757,7 @@ func TestFetchMetricsSkipsWrongNode(t *testing.T) {
 		`{"node_status":{"node_id":1,"node_temperature":35.5}}`,
 		`{"node_id":1,"node_temperature":35.5}`,
 		`{"node_id":1,"node":{"node_id":2,"temperature":35.5}}`,
+		`{"node":{"node_id":"n/a","temperature":35.5,"battery_voltage":"n/a"}}`,
 	} {
 		var modern, legacy atomic.Int32
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -785,6 +787,63 @@ func TestFetchMetricsSkipsWrongNode(t *testing.T) {
 	}
 }
 
+func TestOptionalMetricsSectionsAndAliases(t *testing.T) {
+	m, err := parseMetrics([]byte(`{"node":{"node_id":2,"battery_voltage":"n/a","node_battery_voltage":3,"temperature":21},"ir":"n/a","hub":{"meter_corrupt_reading_count_recv":0}}`), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMeasurement(t, m.BatteryVoltage, 3)
+	checkMeasurement(t, m.Temperature, 21)
+	checkMeasurement(t, m.MeterCorruptCountRecv, 0)
+	for _, section := range []string{"ir", "hub", "hub_attachments"} {
+		body := fmt.Sprintf(`{"node":{"node_id":2,"battery_voltage":3},%q:"n/a"}`, section)
+		m, err := parseMetrics([]byte(body), 2)
+		if err == nil || m.MeterCorruptCountRecv != nil {
+			t.Fatalf("invalid counter section %s: %+v, %v", body, m, err)
+		}
+		checkMeasurement(t, m.BatteryVoltage, 3)
+	}
+}
+
+func TestFetchMetricsPrefersCleanLegacyOverMalformedMeasurement(t *testing.T) {
+	var modern, legacy atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/node_metrics.json" {
+			modern.Add(1)
+			_, _ = io.WriteString(w, `{"node":{"node_id":2,"temperature":"n/a","battery_voltage":2.95}}`)
+			return
+		}
+		legacy.Add(1)
+		_, _ = io.WriteString(w, `{"node_status":{"node_id":2,"temperature":0,"battery_voltage":3}}`)
+	}))
+	defer s.Close()
+	c := NewClient(s.URL, "test", 2)
+	for range 2 {
+		m, err := c.FetchMetrics(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkMeasurement(t, m.Temperature, 0)
+		checkMeasurement(t, m.BatteryVoltage, 3)
+	}
+	if modern.Load() != 1 || legacy.Load() != 2 {
+		t.Fatalf("requests modern=%d legacy=%d", modern.Load(), legacy.Load())
+	}
+}
+
+func TestFetchMetricsRejectsPartialDataFromUnverifiedNode(t *testing.T) {
+	for _, body := range []string{
+		`{"node":{"node_id":1,"temperature":"n/a","battery_voltage":3},"ir":{"invalid_meter_readings_count":5}}`,
+		`{"node":{"node_id":"unknown","battery_voltage":3},"ir":{"invalid_meter_readings_count":5}}`,
+		`{"node":{"node_id":2,"temperature":"n/a"},"hub":{"battery_voltage":3}}`,
+	} {
+		m, err := parseMetrics([]byte(body), 2)
+		if m != (Metrics{}) || err == nil {
+			t.Errorf("accepted measurements from %s: %+v, %v", body, m, err)
+		}
+	}
+}
+
 func TestFetchMetricsReportsBothFailures(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -795,9 +854,13 @@ func TestFetchMetricsReportsBothFailures(t *testing.T) {
 					return
 				}
 				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"node":{"node_id":1,"battery_voltage":3}}`)
 			}))
 			defer s.Close()
-			_, err := NewClient(s.URL, "test", 1).FetchMetrics(t.Context())
+			m, err := NewClient(s.URL, "test", 1).FetchMetrics(t.Context())
+			if m != (Metrics{}) {
+				t.Fatalf("published measurements from HTTP %d: %+v", status, m)
+			}
 			if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "/node_metrics.json") || !strings.Contains(err.Error(), "/metrics.json") {
 				t.Fatalf("expected both endpoint errors, got %v", err)
 			}

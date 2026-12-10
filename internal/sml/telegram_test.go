@@ -11,6 +11,12 @@ import (
 	gosml "github.com/andig/gosml"
 )
 
+// A synthetic DZG-style OpenResponse with a valid message checksum.
+var testOpenResponse = []byte{
+	0x76, 2, 1, 0x62, 0, 0x62, 0, 0x72, 0x63, 1, 1,
+	0x76, 1, 1, 2, '1', 2, '2', 1, 1, 0x63, 0xff, 0xff, 0,
+}
+
 // The synthetic fixture has a header-only FNN ID and a single signed int8
 // power reading. Variants below change its measurement and renew both CRCs.
 func testPowerFrame(t *testing.T, value []byte, count int) []byte {
@@ -98,6 +104,11 @@ func TestValidChecksumOverlappingNextStart(t *testing.T) {
 	badList := bytes.Clone(second)
 	badList[padStart-2] ^= 1
 	binary.BigEndian.PutUint16(badList[len(badList)-2:], gosml.Crc16Calculate(badList, len(badList)-2))
+	openedBadList := bytes.Join([][]byte{start, testOpenResponse, badList[len(start):]}, nil)
+	binary.BigEndian.PutUint16(openedBadList[len(openedBadList)-2:], gosml.Crc16Calculate(openedBadList, len(openedBadList)-2))
+	tornBadEnd := bytes.Clone(partial[:len(partial)-4])
+	tornBadEnd[padStart+len(badClose)-2] ^= 1 // restore the close checksum
+	tornBadEnd[padStart+len(badClose)-1] = 1  // damage the end-of-message field
 	shortStart := second[1:12]
 	for _, test := range []struct {
 		name  string
@@ -114,6 +125,8 @@ func TestValidChecksumOverlappingNextStart(t *testing.T) {
 		{"independent first and recovered readings before a damaged close", [][]byte{first, second[1 : len(second)-4], partial}, []float64{-46, 2}},
 		{"two torn frames before a damaged list", [][]byte{first[:len(first)-4], partial[:len(partial)-4], badList}, nil},
 		{"independent first before a torn frame and damaged list", [][]byte{first, partial[1 : len(partial)-4], badList}, []float64{-46}},
+		{"valid open after torn frame with a damaged end", [][]byte{tornBadEnd, openedBadList}, nil},
+		{"independent first before torn frame and valid open", [][]byte{first, tornBadEnd[1:], openedBadList}, []float64{-46}},
 		{"two full frames", [][]byte{first, second}, []float64{-46, 2}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -146,6 +159,31 @@ func TestStartSequenceInOctetString(t *testing.T) {
 	for _, readings := range got {
 		if readings[0].Raw != "1b1b1b1b01010101" {
 			t.Errorf("escaped reading: %+v", readings[0])
+		}
+	}
+}
+
+func TestDamagedMessageKeepsEmbeddedTelegramInOctets(t *testing.T) {
+	first := testPowerFrame(t, []byte{0x52, 6}, 1)
+	inner := testPowerFrame(t, []byte{0x52, 99}, 1)
+	innerMessage := inner[len(start) : len(inner)-8-int(inner[len(inner)-3])]
+	for _, embedded := range [][]byte{
+		bytes.Join([][]byte{start, testOpenResponse}, nil),
+		bytes.Join([][]byte{start, testOpenResponse, innerMessage}, nil),
+	} {
+		length := len(embedded) + 2
+		octets := append([]byte{0x80 | byte(length>>4), byte(length & 15)}, embedded...)
+		second := testPowerFrame(t, octets, 1)
+		// The first message needs no padding. Keep the second message's
+		// padding and footer, but damage its trailer after the octet value.
+		for _, offset := range []int{1, 2, 4} {
+			wire := bytes.Join([][]byte{first[:len(first)-8], second[len(start):]}, nil)
+			wire[len(wire)-8-int(wire[len(wire)-3])-offset] ^= 1
+			binary.BigEndian.PutUint16(wire[len(wire)-2:], gosml.Crc16Calculate(wire, len(wire)-2))
+			got, err := ParseTelegrams(wire)
+			if err != nil || len(got) != 1 || len(got[0]) != 4 || got[0][0].Value != 6 {
+				t.Fatalf("embedded %d bytes, trailer offset %d: readings %v, error %v", len(embedded), offset, got, err)
+			}
 		}
 	}
 }

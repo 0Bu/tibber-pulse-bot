@@ -117,8 +117,17 @@ const endOfMessage byte = 0xff
 const maxMessageFields = 16 * 1024
 
 type decoder struct {
-	data       []byte
-	fieldsLeft int
+	data          []byte
+	fieldsLeft    int
+	literalOctets []octetRange
+	inTrailer     bool
+}
+
+// Offsets are measured from the end of the file, including when recovery
+// resumes partway through it.
+type octetRange struct {
+	length    int
+	remaining int
 }
 
 func (d *decoder) field(depth int) (field, error) {
@@ -164,7 +173,12 @@ func (d *decoder) field(depth int) (field, error) {
 		if length > len(d.data) {
 			return field{}, io.ErrUnexpectedEOF
 		}
-		for range length {
+		for i := range length {
+			// A checksum or end marker misread as octets can consume bytes
+			// from the next file. Neither trailer field can contain payload.
+			if depth == 0 && length == 6 && i == 4 {
+				d.inTrailer = true
+			}
 			child, err := d.field(depth + 1)
 			if err != nil {
 				return field{}, err
@@ -177,6 +191,9 @@ func (d *decoder) field(depth int) (field, error) {
 			return field{}, errors.New("invalid SML field size")
 		}
 		v.data, d.data = d.data[:size], d.data[size:]
+		if !d.inTrailer && kind == gosml.TYPEOCTETSTRING && bytes.Contains(v.data, start) {
+			d.literalOctets = append(d.literalOctets, octetRange{size, len(d.data)})
+		}
 	}
 	return v, nil
 }
@@ -212,6 +229,11 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 		wire := d.data
 		entries, err := d.messageReadings(wire)
 		if err == nil {
+			// A CRC-checked OpenResponse confirms the recovered start even
+			// without readings. Padding alone cannot confirm a new file.
+			if recovered && wire[0] != 0 {
+				fallback, fallbackRecovered, fallbackErr = nil, false, nil
+			}
 			readings = append(readings, entries...)
 			continue
 		}
@@ -231,7 +253,7 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 		// Four surviving footer escapes followed by a new start look like
 		// escaped data on the wire. Look inside a failed message, but never
 		// split a valid message at a start sequence in an octet string.
-		next := bytes.Index(wire, start)
+		next := d.recoveryStart(wire)
 		if next == 0 {
 			// At a message boundary this is an actual start. The preceding
 			// frame was incomplete even if the following one also fails.
@@ -256,8 +278,30 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 	return readings, recovered, nil
 }
 
+func (d *decoder) recoveryStart(wire []byte) int {
+	next := bytes.Index(wire, start)
+	for _, field := range d.literalOctets {
+		end := len(wire) - field.remaining
+		if next < 0 || next < end-field.length {
+			break
+		}
+		if next+len(start) <= end {
+			// A later bad trailer doesn't turn a complete octet value into
+			// framing. A start crossing the end of that field is still possible.
+			resume := end - len(start) + 1
+			next = bytes.Index(wire[resume:], start)
+			if next >= 0 {
+				next += resume
+			}
+		}
+	}
+	return next
+}
+
 func (d *decoder) messageReadings(wire []byte) ([]Reading, error) {
 	d.fieldsLeft = maxMessageFields
+	d.literalOctets = d.literalOctets[:0]
+	d.inTrailer = false
 	msg, err := d.field(0)
 	if err != nil {
 		return nil, err

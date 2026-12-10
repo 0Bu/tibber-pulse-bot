@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -25,6 +26,7 @@ type retainedEntity struct {
 	serial     string
 	registryID string
 	globalRaw  bool
+	fromReplay bool
 	meterIDs
 	bridgeURL  string
 	name       string
@@ -44,6 +46,7 @@ func (m *MQTTSink) prepareDiscovery(ctx context.Context) error {
 	defer cancel()
 	m.replayMu.Lock()
 	m.replayGeneration++
+	m.retractedAnchors = nil
 	generation := m.replayGeneration
 	m.retained = nil
 	m.replayMu.Unlock()
@@ -54,6 +57,11 @@ func (m *MQTTSink) prepareDiscovery(ctx context.Context) error {
 		topic := msg.Topic()
 		if generation != m.replayGeneration || (!msg.Retained() && !observed[topic]) {
 			return
+		}
+		if len(msg.Payload()) != 0 {
+			// A republished anchor, including one from a different source,
+			// supersedes our prior retraction of that global key.
+			delete(m.retractedAnchors, topic)
 		}
 		entity, ok := m.retainedOwner(topic, msg.Payload())
 		if !ok && !observed[topic] {
@@ -66,6 +74,7 @@ func (m *MQTTSink) prepareDiscovery(ctx context.Context) error {
 		if m.retained == nil {
 			m.retained = make(map[string]retainedEntity)
 		}
+		entity.fromReplay = msg.Retained()
 		m.retained[topic] = entity
 	})
 	select {
@@ -170,6 +179,13 @@ func (m *MQTTSink) collectRetained() {
 	m.replayMu.Lock()
 	for topic, entity := range m.retained {
 		if entity.serial == "" {
+			for name, tracked := range m.entityTopics {
+				if tracked.topic == topic {
+					delete(m.entityTopics, name)
+					delete(m.readingsDiscovered, name)
+					delete(m.diagnosticsDiscovered, name)
+				}
+			}
 			delete(m.history, topic)
 			delete(m.pending, topic)
 			continue
@@ -221,6 +237,16 @@ func (e retainedEntity) observed(ids meterIDs) meterIDs {
 	return ids
 }
 
+func (e retainedEntity) guard(prefix string) string {
+	if e.registryID != "" {
+		return e.registryID
+	}
+	if e.globalRaw && e.meterIDs != (meterIDs{}) {
+		return discovery.RawIdentifier(prefix, e.serverID, e.deviceID)
+	}
+	return e.serial
+}
+
 func (m *MQTTSink) resolveRawIdentity() {
 	m.awaitingAlias = false
 	if !m.rawIdentity() {
@@ -245,7 +271,7 @@ func (m *MQTTSink) resolveRawIdentity() {
 		}
 	}
 	for _, e := range m.history {
-		if e.legacy || e.serial == m.retiredSerial || !m.sameBridge(e) || e.meterIDs == (meterIDs{}) || (e.globalRaw && contradicted[e.serial]) {
+		if e.legacy || e.guard(m.prefix) == m.retiredGuard || !m.sameBridge(e) || e.meterIDs == (meterIDs{}) || (e.globalRaw && contradicted[e.serial]) {
 			continue
 		}
 		ids := e.observed(m.meterIDs)
@@ -258,17 +284,25 @@ func (m *MQTTSink) resolveRawIdentity() {
 	m.awaitingAliasLogged = false
 }
 
+func (m *MQTTSink) anchorTopic(serial string) string {
+	return discovery.ConfigTopic(m.discoveryPrefix, "power_total", discovery.Sensors["power_total"], discovery.Device{MeterSerial: serial})
+}
+
 // A global raw entity can be reused only when its own historic config and
 // the single retained power_total topic corroborate the same pair and source.
 func (m *MQTTSink) ownsLegacy(e retainedEntity) bool {
 	if !e.globalRaw || !e.meterIDs.complete() {
 		return false
 	}
-	anchorTopic := discovery.ConfigTopic(m.discoveryPrefix, "power_total", discovery.Sensors["power_total"], discovery.Device{MeterSerial: e.serial})
+	anchorTopic := m.anchorTopic(e.serial)
 	anchor, ok := m.history[anchorTopic]
 	if !ok || !anchor.globalRaw || !anchor.meterIDs.complete() {
 		return false
 	}
+	return e.samePair(anchor)
+}
+
+func (e retainedEntity) samePair(anchor retainedEntity) bool {
 	if (e.registryID == "") == (anchor.registryID == "") {
 		return e.meterIDs == anchor.meterIDs
 	}
@@ -276,6 +310,55 @@ func (m *MQTTSink) ownsLegacy(e retainedEntity) bool {
 		return e.meterIDs == e.observed(anchor.meterIDs)
 	}
 	return anchor.meterIDs == anchor.observed(e.meterIDs)
+}
+
+// A retained sensor can arrive after this client acknowledged removal of its
+// historic anchor. That proof only authorizes cleanup in the same subscription
+// and for the same successor; it never authorizes publishing a global config.
+func (m *MQTTSink) retiredDependent(entity retainedEntity) bool {
+	if !entity.fromReplay || entity.name == "power_total" || !entity.meterIDs.complete() || !m.sameBridge(entity) {
+		return false
+	}
+	topic := m.anchorTopic(entity.serial)
+	m.replayMu.Lock()
+	defer m.replayMu.Unlock()
+	anchor, ok := m.retractedAnchors[topic]
+	return ok && entity.samePair(anchor)
+}
+
+var errRetainedChanged = errors.New("retained inventory changed during cleanup")
+
+func (m *MQTTSink) retractConfig(ctx context.Context, topic string, entity retainedEntity) error {
+	anchor := entity.globalRaw && entity.name == "power_total"
+	m.replayMu.Lock()
+	_, changed := m.retained[topic]
+	if entity.globalRaw && !changed {
+		_, changed = m.retained[m.anchorTopic(entity.serial)]
+	}
+	if changed {
+		// A callback received newer ownership evidence while we waited for
+		// another publish. Reconcile it before issuing this tombstone.
+		m.replayMu.Unlock()
+		return errRetainedChanged
+	}
+	if anchor {
+		if m.retractedAnchors == nil {
+			m.retractedAnchors = make(map[string]retainedEntity)
+		}
+		m.retractedAnchors[topic] = entity
+	}
+	m.replayMu.Unlock()
+	err := m.publish(ctx, topic, true, "")
+	if err != nil && anchor {
+		m.replayMu.Lock()
+		delete(m.retractedAnchors, topic)
+		m.replayMu.Unlock()
+	}
+	return err
+}
+
+func (m *MQTTSink) ownsTrackedLegacy(e retainedEntity) bool {
+	return m.ownsLegacy(e) && e.guard(m.prefix) == m.discoverySerial
 }
 
 func (m *MQTTSink) entityDevice(name string, spec discovery.SensorSpec) discovery.Device {
@@ -331,6 +414,9 @@ func (m *MQTTSink) classifyPending(entity retainedEntity, hostID, euiID string) 
 	case m.device.MeterSerial == "":
 		return pendingKeep
 	case entity.globalRaw && !m.ownsLegacy(entity):
+		if m.retiredDependent(entity) {
+			return pendingRetract
+		}
 		// A different source may own the global key. Keep it until stronger
 		// retained evidence arrives or its operator removes it.
 		return pendingKeep
@@ -360,7 +446,7 @@ func (m *MQTTSink) retractPending(ctx context.Context, retractAnchors bool) erro
 		case pendingDrop:
 			delete(m.pending, topic)
 		case pendingRetract:
-			if err := m.publish(ctx, topic, true, ""); err != nil {
+			if err := m.retractConfig(ctx, topic, entity); err != nil {
 				return err
 			}
 			delete(m.pending, topic)

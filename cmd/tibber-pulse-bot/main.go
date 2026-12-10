@@ -202,9 +202,8 @@ func pollDiagnostics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTT
 	metrics, metricsErr := c.FetchMetrics(ctx)
 	if metricsErr != nil {
 		log.Printf("metrics fetch: %v", metricsErr)
-	} else {
-		u.Metrics = metrics
 	}
+	u.Metrics = metrics
 	if n, err := c.FetchNode(ctx); err != nil {
 		log.Printf("node fetch: %v", err)
 	} else {
@@ -217,7 +216,7 @@ func pollDiagnostics(ctx context.Context, c *pulse.Client, mqttSink *output.MQTT
 	}
 	hasNodeData := u.Node != nil && (u.Node.Available != nil || u.Node.LastDataMS != nil)
 	hasWiFiData := u.Status != nil && u.Status.WiFi.RSSI != nil
-	if ctx.Err() != nil || (metricsErr != nil && !hasNodeData && !hasWiFiData) {
+	if ctx.Err() != nil || (metrics == (pulse.Metrics{}) && !hasNodeData && !hasWiFiData) {
 		return
 	}
 	if mqttSink != nil {
