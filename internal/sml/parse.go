@@ -2,6 +2,8 @@ package sml
 
 import (
 	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -11,12 +13,26 @@ import (
 
 // Reading is a single OBIS value extracted from an SML frame.
 type Reading struct {
-	OBIS  string  // human-readable OBIS code, e.g. "1-0:1.8.0*255"
-	Name  string  // mnemonic name (e.g. "energy_import_total"), empty if unknown
-	Value float64 // scaled numeric value, when numeric
-	Bool  *bool   `json:",omitempty"` // set for SML booleans, including false
-	Raw   string  // hex string for octet-string values (e.g. serial number)
-	Unit  string  // unit symbol (W, Wh, V, A, Hz, ...) or empty
+	OBIS        string  // human-readable OBIS code, e.g. "1-0:1.8.0*255"
+	Name        string  // mnemonic name (e.g. "energy_import_total"), empty if unknown
+	Value       float64 // scaled numeric value, when numeric
+	Bool        *bool   `json:",omitempty"` // set for SML booleans, including false
+	Raw         string  // hex string for octet-string values (e.g. serial number)
+	EmptyOctets bool    `json:",omitempty"` // Empty wire string; Raw also defaults to "" for numbers.
+	Unit        string  // unit symbol (W, Wh, V, A, Hz, ...) or empty
+}
+
+// MarshalJSON retains the inspection format for existing values. An empty
+// octet string has a Raw field and no numeric Value, distinct from zero.
+func (r Reading) MarshalJSON() ([]byte, error) {
+	type fields Reading
+	if !r.EmptyOctets {
+		return json.Marshal(fields(r))
+	}
+	return json.Marshal(struct {
+		fields
+		Value *float64 `json:",omitempty"`
+	}{fields: fields(r)})
 }
 
 // ParseFrames returns the flattened readings used by the inspection CLI.
@@ -60,18 +76,14 @@ func entryToReading(e gosml.ListEntry) Reading {
 			}
 		}
 		r.Value = val * math.Pow10(scaler)
-	default:
-		if len(e.Value.DataBytes) > 0 {
-			cleanBytes := bytes.Trim(e.Value.DataBytes, "\x00 \t\r\n")
-			if r.Name == "manufacturer" && len(cleanBytes) > 0 && isASCIIString(cleanBytes) {
-				r.Raw = strings.ToUpper(string(cleanBytes))
-			} else {
-				b := strings.Builder{}
-				for _, x := range e.Value.DataBytes {
-					fmt.Fprintf(&b, "%02x", x)
-				}
-				r.Raw = b.String()
-			}
+	case gosml.TYPEOCTETSTRING:
+		raw := e.Value.DataBytes
+		r.EmptyOctets = len(raw) == 0
+		clean := bytes.Trim(raw, "\x00 \t\r\n")
+		if r.Name == "manufacturer" && len(clean) > 0 && isASCIIString(clean) {
+			r.Raw = strings.ToUpper(string(clean))
+		} else {
+			r.Raw = hex.EncodeToString(raw)
 		}
 	}
 	return r

@@ -93,8 +93,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", "NAME", "OBIS", "VALUE", "RAW")
 	fmt.Fprintln(table, strings.Repeat("-", 75))
 	for _, r := range readings {
-		valStr := ""
-		if r.Bool != nil {
+		valStr, raw := "", r.Raw
+		if r.EmptyOctets {
+			raw = `""`
+		} else if r.Bool != nil {
 			valStr = fmt.Sprint(*r.Bool)
 		} else if r.Raw == "" {
 			if r.Unit != "" {
@@ -103,7 +105,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				valStr = fmt.Sprintf("%.3f", r.Value)
 			}
 		}
-		fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", r.Name, r.OBIS, valStr, r.Raw)
+		fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", r.Name, r.OBIS, valStr, raw)
 	}
 	if err := table.Flush(); err != nil {
 		fmt.Fprintf(stderr, "error writing table: %v\n", err)

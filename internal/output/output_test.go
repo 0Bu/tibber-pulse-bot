@@ -37,6 +37,35 @@ func TestReadingState(t *testing.T) {
 	}
 }
 
+func TestEmptyOctetsRemainStrings(t *testing.T) {
+	readings := []sml.Reading{
+		{Name: "power_total", Unit: "W", EmptyOctets: true},
+		{Name: "power_l1", Unit: "W", Value: 0},
+		{Name: "power_l2", Unit: "W", Bool: ptr(false)},
+		{OBIS: "1-0:96.50.2*6", EmptyOctets: true},
+	}
+	state := readingState(readings)
+	if state["power_total"] != "" || state["power_l1"] != float64(0) || state["power_l2"] != false {
+		t.Fatalf("MQTT scalar types: %#v", state)
+	}
+	if got := state["obis"].(map[string]any)["1-0:96.50.2*6"]; got != "" {
+		t.Fatalf("unknown OBIS octets = %#v, want empty string", got)
+	}
+	var full, compact strings.Builder
+	if err := NewStdoutSink(&full).Publish(t.Context(), readings); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(full.String(), `1-0:96.50.2*6 = ""`) {
+		t.Fatalf("empty octets in stdout: %s", full.String())
+	}
+	if err := NewCompactStdoutSink(&compact).Publish(t.Context(), readings); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(compact.String(), `P="" P1=0.000W P2=false`) {
+		t.Fatalf("compact output: %s", compact.String())
+	}
+}
+
 func TestDiagnosticStateIsReduced(t *testing.T) {
 	var status pulse.Status
 	status.WiFi.RSSI = ptr(-55)

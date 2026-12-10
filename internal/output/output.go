@@ -43,18 +43,23 @@ func (s *StdoutSink) Publish(_ context.Context, readings []sml.Reading) error {
 		if name == "" {
 			name = r.OBIS
 		}
-		if r.Bool != nil {
-			fmt.Fprintf(&block, "  %-22s %s = %t\n", name, r.OBIS, *r.Bool)
-			continue
-		}
-		if r.Raw != "" {
-			fmt.Fprintf(&block, "  %-22s %s = %s\n", name, r.OBIS, r.Raw)
-			continue
-		}
-		fmt.Fprintf(&block, "  %-22s %s = %.3f %s\n", name, r.OBIS, r.Value, r.Unit)
+		fmt.Fprintf(&block, "  %-22s %s = %s\n", name, r.OBIS, readingText(r, " "))
 	}
 	_, err := io.WriteString(s.w, block.String())
 	return err
+}
+
+func readingText(r sml.Reading, unitSeparator string) string {
+	switch {
+	case r.Bool != nil:
+		return strconv.FormatBool(*r.Bool)
+	case r.EmptyOctets:
+		return `""`
+	case r.Raw != "":
+		return r.Raw
+	default:
+		return fmt.Sprintf("%.3f%s%s", r.Value, unitSeparator, r.Unit)
+	}
 }
 
 func (s *StdoutSink) Close() {}
@@ -96,7 +101,7 @@ func (s *CompactStdoutSink) Publish(_ context.Context, readings []sml.Reading) e
 		if !ok {
 			continue
 		}
-		fmt.Fprintf(&b, " %s=%.3f%s", short(k), r.Value, r.Unit)
+		fmt.Fprintf(&b, " %s=%s", short(k), readingText(r, ""))
 	}
 	b.WriteByte('\n')
 	_, err := s.w.Write([]byte(b.String()))
@@ -334,7 +339,7 @@ func readingState(readings []sml.Reading) map[string]any {
 		var value any = r.Value
 		if r.Bool != nil {
 			value = *r.Bool
-		} else if r.Raw != "" {
+		} else if r.Raw != "" || r.EmptyOctets {
 			value = r.Raw
 		}
 		if r.Name != "" {
