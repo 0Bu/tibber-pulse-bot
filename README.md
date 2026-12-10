@@ -309,13 +309,14 @@ link, or WiFi problem:
 | `corrupt_readings` | Corrupt telegram counter |
 
 If one endpoint fails, the bot publishes the fields available from the
-others. If a metrics response identifies a different node, the bot tries
-the other metrics endpoint. In `/nodes.json` it reads availability and data age
-from the configured node, even if another node has malformed fields. Older
-firmware may omit the node ID in a single-node object.
-A missing diagnostic field represents an unknown value. Zero and
-false are valid measurements. The corrupt-reading counter requires a
-cumulative firmware counter.
+others. It checks the node ID before using measurements and tries the other
+metrics endpoint if the preferred response is unusable or contains an
+invalid value. If that fallback also fails, valid measurements from a
+matching node can still be published. In `/nodes.json` it reads availability
+and data age independently for the configured node. Older firmware may omit
+the node ID in a single-node object. A missing or malformed diagnostic
+value appears as unknown. Zero and false are valid measurements. The
+corrupt-reading counter requires a cumulative firmware counter.
 
 No per-value state topics are emitted. Home Assistant discovery still uses one
 retained config topic per entity, as required by HA, but every measurement
@@ -381,15 +382,19 @@ settings if they reference one of those entities. Raw meters also get a new
 HA device identifier. Review automations tied to the device even when the
 individual entity IDs are preserved.
 
-The bot processes late discovery messages and deletions during operation and
-reads the broker's current retained configs after reconnecting. If old
-installations already overwrote each other's configs, the broker can only
-supply the last retained payload per topic. Restoring an overwritten config
-requires a backup. A global config with unverified ownership can remain on
-the broker and show as unknown alongside its replacement. Check its state
-topic and the affected dashboards before removing it manually. When upgrading
-from a version with unguarded templates and replacing a meter at the same
-time, remove the retired meter's old configs first.
+The bot processes late discovery messages and deletions and reads the broker's
+retained configs again after reconnecting. During a meter replacement it can
+remove an old sensor that arrives after its verified total-power config was
+deleted. That proof lasts for the current MQTT session and replacement meter.
+If the bot restarts or reconnects between those messages, the old sensor can
+remain as unknown. Check its state topic before removing it manually.
+
+A global config with unverified ownership can also remain alongside its
+replacement. If old installations overwrote each other's configs, the broker
+can only supply the last retained payload per topic. Restoring an overwritten
+config requires a backup. When upgrading from a version with unguarded
+templates and replacing a meter at the same time, remove the retired meter's
+old configs first.
 
 ## Stdout output
 
