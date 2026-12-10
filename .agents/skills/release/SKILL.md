@@ -1,6 +1,6 @@
 ---
 name: release
-description: Ship a new tibber-pulse-bot release. Releases are automatic — release.yml patch-bumps and tags on every code merge to main. Use this to drive and verify that pipeline, or to cut a manual minor/major tag when a patch bump isn't enough.
+description: Ship a new tibber-pulse-bot release. A green main push with unpublished image inputs can create a patch release. Use this to verify that pipeline or to cut a manual minor or major tag.
 disable-model-invocation: true
 ---
 
@@ -13,19 +13,19 @@ Releases are **automated** — for the normal case you do not tag by hand (see
 ## The automated flow (normal patch release)
 
 1. `test.yml` runs the Go, policy, Compose and Helm checks on every push to
-   `main`. Its release job calls `release.yml` only after both test jobs pass
-   for that exact push SHA and the full push changes an image input: a non-test
-   Go file outside `cmd/sml-inspect/`, `go.mod`, `go.sum`, `Dockerfile` or
-   `.dockerignore`. Documentation and chart-pin updates still run the checks.
-   Each main push gets its own test run. Successful image-changing pushes
-   queue for tag creation. If a newer commit is released first, it includes
-   the earlier changes.
-2. `release.yml` reads the latest `vX.Y.Z` tag, bumps the **patch**
-   (`X.Y.(Z+1)`, or `v0.1.0` if no tag exists yet), and pushes that tag as
-   `github-actions[bot]`. A retry reuses the release tag already pointing at that
-   commit and checks its remote target before dispatching the image build.
-   An untagged commit already included in a newer release is skipped. A commit
-   on a history that diverges from the latest release stops the workflow.
+   `main`. Each push gets a separate run. After both test jobs pass for the
+   exact push SHA, `release.yml` queues its tag decision and compares the SHA
+   with the highest `vX.Y.Z` tag. The comparison covers non-test Go files
+   outside `cmd/sml-inspect/`, `go.mod`, `go.sum`, `Dockerfile` and
+   `.dockerignore`. If a push fails its tests, a later green test-only fix
+   can release its pending image changes.
+2. Changed image inputs get a **patch** tag (`X.Y.(Z+1)`, or `v0.1.0` for
+   the first image). A later push with failing checks leaves the earlier green
+   SHA eligible. If `main` restores all the released image inputs, a delayed
+   run skips the reverted change. Runs already included in a newer release and
+   runs with unchanged inputs finish without a new tag. A history that diverges
+   from the latest release stops the workflow. A retry reuses the release tag
+   already pointing at that commit and checks its remote target before dispatch.
 3. It dispatches `docker.yml` at that tag. The build verifies the expected commit, runs govulncheck, builds
    `linux/amd64,linux/arm64`, and pushes **exactly one** image tag `:X.Y.Z` to
    GHCR — no `:latest`, no floating `:X` / `:X.Y`, no `:main`, no bare `:<sha>`.
@@ -34,8 +34,8 @@ Releases are **automated** — for the normal case you do not tag by hand (see
    A historical tag runs the Docker workflow stored at that revision.
 4. `docker.yml` then dispatches `renovate.yaml`, which opens a PR bumping the
    chart (`values.yaml` tag + `Chart.yaml`), `docker-compose.yml`, and the
-   pinned digest in the docs to the new `X.Y.Z@sha256:<digest>`. Those bumps are
-   path-filtered out of the release trigger, so they never start another build.
+   pinned digest in the docs to the new `X.Y.Z@sha256:<digest>`. Those pins
+   leave the image inputs unchanged and do not produce another version.
 
 **So to ship a patch release: merge the code PR to `main`** and let the pipeline
 run. The Renovate bump PR merges itself once its tests are green (no merge
