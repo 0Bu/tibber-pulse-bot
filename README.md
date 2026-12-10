@@ -277,11 +277,14 @@ Known OBIS values use these JSON field names:
 - `energy_import_t1` / `t2`, `energy_export_t1` / `t2` — per-tariff energy [Wh]
 - `voltage_l1` / `l2` / `l3`, `current_l1` / `l2` / `l3`, `frequency`
 - `manufacturer` — 3-letter ASCII (e.g. `LGZ`)
-- `meter_serial` — `<manufacturer>-<serial>` (e.g. `LGZ-81199038`)
+- `meter_serial` — the FNN serial (e.g. `LGZ-81199038`), or the source-specific identity described under Home Assistant discovery when only raw IDs are available
 - `server_id` — raw 10-byte FNN server-ID as hex (OBIS 1-0:96.1.0*255)
 - `device_id` — equipment identifier (OBIS 1-0:0.0.9*255)
 
-The bot also reads a server ID supplied in the SML response header. Each complete telegram produces its own MQTT document, including when several arrive in one poll. Boolean OBIS values keep their JSON boolean type.
+The bot also reads a server ID supplied in the SML response header. Each complete
+telegram produces its own MQTT document, including when several arrive in one
+poll. Boolean OBIS values keep their JSON boolean type. An empty SML octet
+string is published as the JSON string `""`. Numeric zero is published as `0`.
 
 Unknown OBIS codes remain available in the readings payload's nested `obis`
 object instead of creating arbitrary topics:
@@ -307,7 +310,9 @@ link, or WiFi problem:
 
 If one endpoint fails, the bot publishes the fields available from the
 others. If a metrics response identifies a different node, the bot tries
-the other metrics endpoint. Older firmware may omit the node ID.
+the other metrics endpoint. In `/nodes.json` it reads availability and data age
+from the configured node, even if another node has malformed fields. Older
+firmware may omit the node ID in a single-node object.
 A missing diagnostic field represents an unknown value. Zero and
 false are valid measurements. The corrupt-reading counter requires a
 cumulative firmware counter.
@@ -346,33 +351,45 @@ grid sources directly). When the MSB later enables the extended EDL40
 profile (per-phase power, voltage, current, frequency), those entities
 appear in HA automatically — the bot announces newly seen sensors on the fly.
 
-When discovery is enabled, state documents include the identified meter's
-`meter_serial`. The discovery templates use this identity so that a replacement
-meter cannot feed the previous meter's history. A missing field is shown as
-unknown. Existing entity unique IDs remain stable.
+With discovery enabled, HA checks the `meter_serial` field on readings and
+diagnostics before accepting a value. An FNN meter keeps its existing serial
+and entity IDs. For other meters the bot derives the field from the exact
+`--mqtt-topic` and the observed server and device IDs. Two bridges sharing a
+broker need distinct topic prefixes. Keep each prefix stable across restarts.
+Automations that need the meter's original identifiers can read `server_id`
+and `device_id` directly.
 
-If one telegram identifies the meter by server ID and a later one supplies
-only an unfamiliar device ID, they could come from different meters. Until
-a comparable identifier resolves the change, raw readings and diagnostics
-continue on MQTT without a `meter_serial` and the Home Assistant entities
-show unknown. After a confirmed replacement, the bot retries cleanup of the
-old discovery configs before publishing readings under the new serial.
+A server ID and a device ID seen in separate telegrams may belong to different
+meters. While the evidence is ambiguous, readings and diagnostics continue on
+MQTT and the affected HA entities show unknown. A meter that only reports one
+kind of raw ID can get its own entity. Confirmation of a full pair can create
+a new entity for that pair. If an older retained pair could also match the
+only raw ID a meter sends, HA waits for a distinguishing observation. To move
+that installation to a new single-ID entity, back up the old configs and
+remove the obsolete ones after verifying which meter is connected. When a
+physical replacement reports only the same identifier as its predecessor,
+the stream can distinguish the two only once a different identifier arrives.
 
-For automatic cleanup of older discovery configurations, grant the bot
-`SUBSCRIBE` on `<ha-discovery-prefix>/+/+/config` and permission to remove
-its own retained configurations. The bot also uses those configs to recover
-the existing Home Assistant identity of a meter with separate raw server and
-device IDs. On the first raw ID after startup, it collects retained configs
-for one second. If a previous config and the first telegram identify the meter
-by different kinds of ID, the bot keeps the config and waits for a comparable
-identifier. A conflicting config that arrives after the startup window can
-change the attribution of future readings. An earlier reading may already
-have reached the other meter's entity.
-If the broker denies read access, a restart can give such a meter a new HA
-entity, and retired meter or legacy Bridge configs need manual removal.
-When upgrading and replacing a meter together, clear the retired
-meter's old configs first. Earlier templates accept a reading before the
-broker has finished replaying those configs for cleanup.
+**Upgrading an existing raw-ID installation.** Grant the bot `SUBSCRIBE` on
+`<ha-discovery-prefix>/+/+/config` and permission to update or remove its own
+retained configs. To preserve an existing HA unique ID, the bot looks for a
+retained total-power config for the same MQTT prefix and a complete server
+and device ID pair matching the meter. It checks each sensor's config before
+reusing that sensor's unique ID. Missing, partial, or conflicting ownership
+evidence can therefore result in a new entity. Check HA dashboards and Energy
+settings if they reference one of those entities. Raw meters also get a new
+HA device identifier. Review automations tied to the device even when the
+individual entity IDs are preserved.
+
+The bot processes late discovery messages and deletions during operation and
+reads the broker's current retained configs after reconnecting. If old
+installations already overwrote each other's configs, the broker can only
+supply the last retained payload per topic. Restoring an overwritten config
+requires a backup. A global config with unverified ownership can remain on
+the broker and show as unknown alongside its replacement. Check its state
+topic and the affected dashboards before removing it manually. When upgrading
+from a version with unguarded templates and replacing a meter at the same
+time, remove the retired meter's old configs first.
 
 ## Stdout output
 

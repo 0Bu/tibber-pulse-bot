@@ -48,7 +48,7 @@ This document defines architecture, protocols, coding invariants, verification p
 ### Bridge Protocol Facts & Invariants
 
 - **Bridge Credentials**: Authentication is always HTTP Basic Auth `admin:<password>` (9-character QR code sticker password).
-- **Push Endpoint (Live, Default)**: `ws://<bridge>/ws` with HTTP Basic auth header. Streams framed telegrams `<header>BODY`. Non-SML topics or bodies under 16 bytes are ignored. Reconnect-delay defaults to 100 ms (avoids dropped telegrams during routine bridge idle socket drops). EOF / abnormal-close errors are returned as `pulse.ErrPeerClosed` and logged silently unless `-v` is set. Stops deterministically on permanent HTTP 401 (invalid password). On HTTP 404 (legacy bridge firmware) or when push fails to deliver a usable meter telegram and HTTP returns one, it falls back to poll mode automatically.
+- **Push Endpoint (Live, Default)**: `ws://<bridge>/ws` with HTTP Basic auth header. Streams framed telegrams `<header>BODY`. Non-SML topics or bodies under 16 bytes are ignored. Reconnect-delay defaults to 100 ms (avoids dropped telegrams during routine bridge idle socket drops). EOF / abnormal-close errors are returned as `pulse.ErrPeerClosed` and logged silently unless `-v` is set. Stops on HTTP 401 or 403 and reports the status. On HTTP 404 (legacy bridge firmware) or when push fails to deliver a usable meter telegram and HTTP returns one, it falls back to poll mode automatically.
 - **Push Frame Format**: `<key:value key:"value" ...>BODY` — ASCII header (key/value pairs, values optionally quoted) followed by raw payload after the first `>` byte. For SML topics, the body is the same SML 1.04 binary the poll endpoint returns.
 - **Poll Endpoint (Fallback)**: `http://<bridge>/node_data.json?node_id=N` or `http://<bridge>/data.json?node_id=N` at `--interval` (default 10 s) with HTTP Basic auth. Returns binary SML 1.04, **not** JSON despite the suffix. Modern firmware uses `/node_data.json`, older firmware uses `/data.json`; the client automatically detects and caches the working endpoint.
 - **Diagnostics Endpoints**: Modern firmware uses `/node_metrics.json` with top-level `node`/`ir`/`hub` sections; legacy firmware uses `/metrics.json` with `node_status`/`hub_attachments`. The client seamlessly parses both schemas.
@@ -68,7 +68,7 @@ This document defines architecture, protocols, coding invariants, verification p
 
 ### Acquisition Modes
 
-- **`push` (default)**: Lower latency, no polling load on the bridge. Reconnect delay default 100 ms. Falls back to poll on HTTP 404 or missing usable WS telegrams while HTTP polling yields a meter reading; HTTP 401 stops acquisition.
+- **`push` (default)**: Lower latency, no polling load on the bridge. Reconnect delay default 100 ms. Falls back to poll on HTTP 404 or missing usable WS telegrams while HTTP polling yields a meter reading; HTTP 401 or 403 stops acquisition.
 - **`poll`**: Polling interval default 10 s.
 
 ### Stdout & Logging Conventions
@@ -125,7 +125,7 @@ This document defines architecture, protocols, coding invariants, verification p
 ### MQTT Topic Naming
 
 - One JSON document per SML telegram → `<topic-prefix>/readings`. Known OBIS values are top-level fields; unknown values live under the nested `obis` object with their original OBIS code as key.
-- One reduced bridge-health JSON document → `<topic-prefix>/diagnostics` every `--metrics-interval`. Contains availability, last-data age, WiFi & bridge RSSIs, battery voltage, temperature, and corrupt-reading count.
+- Each `--metrics-interval`, publish available bridge-health fields to `<topic-prefix>/diagnostics` when at least one is present. Fields cover availability, last-data age, WiFi and meter-link RSSI, battery voltage, temperature and the corrupt-reading count.
 - Availability → `<topic-prefix>/status`, retained `online`/`offline`. Set as MQTT Last Will, republished `online` on every (re)connect, `offline` in `MQTTSink.Close()`. It is the only retained non-discovery topic.
 - Never reintroduce per-value state topics.
 - HA discovery config topics remain one retained topic per entity because those represent registry configuration, not live state.
@@ -134,12 +134,12 @@ This document defines architecture, protocols, coding invariants, verification p
 
 - Implemented in `internal/discovery/discovery.go`.
 - Flags: `--ha-discovery` (off by default) + `--ha-discovery-prefix` (default `homeassistant`).
-- Discovery publishes lazily after the first SML frame because the meter serial is the shared HA device identifier. Measurements and diagnostics belong to the same device; diagnostics use `entity_category: diagnostic`.
-- **Single Device Invariant**: Both meter readings and bridge diagnostics are grouped under one single device with device identifier `dev.MeterSerial` (e.g. `LGZ-81199038`) and entity unique IDs prefixed with `tibber_pulse_<meter_serial>`.
+- Discovery publishes lazily when an SML reading identifies the meter. Measurements and diagnostics share one HA device. Diagnostics use `entity_category: diagnostic`.
+- FNN meters use their serial as the registry identifier. For raw IDs, bind the state identity to the MQTT topic prefix and distinguish server IDs from device IDs. Preserve an older entity unique ID only when its retained config and the total-power config identify the same source and meter.
 - Newly appearing sensors (e.g. upon EDL40 activation) auto-announce on the fly without restart.
 - Discovery messages are published with **`retain: true`** (HA convention to rebuild registry after restart). The `readings` and `diagnostics` state messages are **not** retained.
 - Every config carries `availability_topic: <topic-prefix>/status` and, unless `--expire-after < 0`, an `expire_after` (readings and diagnostics get separate values from `calculateExpiration`; chart value `homeAssistant.expireAfter`).
-- `unique_id` and the object part of `default_entity_id` derive from `tibber_pulse_<serial>_<sensor>` (lowercased, non-alphanumerics → underscore) — stable across restarts and upgrades.
+- The object part of `default_entity_id` matches `unique_id`. New entities use `tibber_pulse_<identifier>_<sensor>` with a sanitized registry key.
 - **OBIS ↔ Discovery Parity**: `discovery.Sensors` MUST stay in sync with `obisNames` in `internal/sml/parse.go`. String-valued readings (`server_id`, `device_id`, `manufacturer`, `meter_serial`) carry metadata and are excluded from numeric sensors. Guarded by `TestObisNamesHaveDiscoverySpecs`.
 - **Discovery publication**: Meter transitions and discovery publications are serialized. Record an announcement or remove a retired config only after the broker acknowledges the publication.
 
@@ -221,7 +221,7 @@ This repository uses an open, vendor-independent agent setup adhering to univers
 | **`security-scan`** | Audits codebase for vulnerabilities (`govulncheck`), credential leaks, and git isolation | Secret scanning, dependency checks |
 | **`ha-discovery-validate`** | Validates Home Assistant MQTT Discovery specs, OBIS-sensor parity, availability topic and `expire_after` | `TestObisNamesHaveDiscoverySpecs`, `TestCalculateExpiration` |
 | **`live-test`** | Automated end-to-end test against real bridge hardware (`192.168.107.118`) | `run_live_test.sh`, REST, SML, WS & MQTT round-trip (`LIVE_TEST_SKIP_MQTT=1` to skip) |
-| **`release`** | Automates patch and minor/major releases via GitHub Actions pipeline | Workflow dispatch, tag verification |
+| **`release`** | Verifies automatic patch releases and documents manual minor/major tagging | Workflow dispatch, tag verification |
 | **`pr-hygiene-review`** | Human pass over commits, PR text and diff for personal data, secrets and non-English prose | `scripts/check-pr-hygiene.sh` + manual read |
 
 ### Agent Personas & Reviewers (`.agents/agents/`)
