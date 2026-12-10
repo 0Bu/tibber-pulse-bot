@@ -12,18 +12,18 @@ fail=0
 drift() { echo "DRIFT: $*"; fail=1; }
 ok() { echo "ok:    $*"; }
 
-# 1. CLI flags <-> README flag table, both directions.
+# 1. CLI flags <-> docs/REFERENCE.md flag table, both directions.
 code_flags=$(grep -oE 'flag\.(String|Bool|Int|Duration)\("[a-z0-9-]+"' cmd/tibber-pulse-bot/main.go \
   | sed -E 's/.*\("//; s/"$//' | sort -u)
-doc_flags=$(grep -oE '^\| `-{1,2}[a-z0-9-]+`' README.md | sed -E 's/^\| `-{1,2}//; s/`$//' | sort -u)
+doc_flags=$(grep -oE '^\| `-{1,2}[a-z0-9-]+`' docs/REFERENCE.md | sed -E 's/^\| `-{1,2}//; s/`$//' | sort -u)
 n=0
 for f in $code_flags; do
-  grep -qx -- "$f" <<<"$doc_flags" || { drift "flag --$f (cmd/tibber-pulse-bot/main.go) missing from README.md 'CLI flags' table"; n=1; }
+  grep -qx -- "$f" <<<"$doc_flags" || { drift "flag --$f (cmd/tibber-pulse-bot/main.go) missing from docs/REFERENCE.md 'CLI Flags' table"; n=1; }
 done
 for f in $doc_flags; do
-  grep -qx -- "$f" <<<"$code_flags" || { drift "README.md documents --$f, which cmd/tibber-pulse-bot/main.go no longer defines"; n=1; }
+  grep -qx -- "$f" <<<"$code_flags" || { drift "docs/REFERENCE.md documents --$f, which cmd/tibber-pulse-bot/main.go no longer defines"; n=1; }
 done
-[ "$n" = 0 ] && ok "CLI flags match README ($(wc -w <<<"$code_flags") flags)"
+[ "$n" = 0 ] && ok "CLI flags match docs/REFERENCE.md ($(wc -w <<<"$code_flags") flags)"
 
 # 2. Every .Values path a chart template reads is documented in chart/README.md.
 n=0

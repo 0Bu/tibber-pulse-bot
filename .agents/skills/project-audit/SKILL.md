@@ -35,7 +35,7 @@ reflected in the docs, and no doc should mention a flag that no longer exists.
 grep -nE 'flag\.(String|Bool|Int|Duration)\(' cmd/tibber-pulse-bot/main.go
 ```
 
-Cross-check each `--flag` and its **default** against `README.md`, `AGENTS.md`,
+Cross-check each `--flag` and its **default** against `docs/REFERENCE.md`, `AGENTS.md`,
 and the chart (`chart/values.yaml` + `chart/templates/deployment.yaml` args).
 Flag added but undocumented, flag removed but still documented, or a default
 that disagrees (current defaults: `--reconnect-delay` 100 ms,
@@ -63,7 +63,7 @@ is the chart's own semver and is expected to differ.)
 
 ```bash
 head -1 go.mod
-grep -rn '0Bu\|0bu' go.mod chart/values.yaml docker-compose.yml README.md chart/README.md
+grep -rn '0Bu\|0bu' go.mod chart/values.yaml docker-compose.yml README.md docs/ chart/README.md
 ```
 
 The Go module (`github.com/0Bu/tibber-pulse-bot`) and every import must use the
@@ -121,12 +121,12 @@ extended set" matches the actual map.
 
 The sink publishes exactly three state topics under `<topic-prefix>`:
 `readings` and `diagnostics` (not retained) and `status` (retained
-`online`/`offline`, also the MQTT Last Will). Confirm README "MQTT topics"
-and AGENTS.md list the same set, and that no doc still claims "exactly two" topics:
+`online`/`offline`, also the MQTT Last Will). Confirm `docs/REFERENCE.md` "MQTT Topics & Payloads"
+and `AGENTS.md` list the same set, and that no doc still claims "exactly two" topics:
 
 ```bash
 grep -nE 'availabilityTopic|SetWill|"/readings"|"/diagnostics"|"/status"' internal/output/output.go
-grep -nE 'topic-prefix>/|<prefix>/|exactly two' README.md AGENTS.md
+grep -nE 'topic-prefix>/|<prefix>/|exactly two' README.md docs/ AGENTS.md
 ```
 
 ## 9. Bridge endpoint names
@@ -137,12 +137,12 @@ to legacy `/data.json` / `/metrics.json` (`internal/pulse/client.go`,
 endpoint should mention the modern one first:
 
 ```bash
-grep -rnE '/(node_)?(data|metrics)\.json' README.md AGENTS.md .agents/skills
+grep -rnE '/(node_)?(data|metrics)\.json' README.md docs/ AGENTS.md .agents/skills
 ```
 
 A lone `/data.json` or `/metrics.json` without the modern counterpart → drift.
 
-## 10. README behavioural claims vs code
+## 10. README & docs/REFERENCE.md behavioural claims vs code
 
 Spot-check that headline claims still hold: default acquisition mode (`push`)
 and its automatic fall-back to poll (on `/ws` 404, or missing usable WS telegrams while HTTP
