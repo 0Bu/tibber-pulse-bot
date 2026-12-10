@@ -668,23 +668,78 @@ func TestStaleCleanupRetriesWithoutOrphaningHistoricSensors(t *testing.T) {
 func TestLateLegacySensorAfterConfirmedAnchorRetraction(t *testing.T) {
 	power := historicRawConfig(t, "power_total", "0101", "0101", "0202")
 	energy := historicRawConfig(t, "energy_import_total", "0101", "0101", "0202")
+	for _, tt := range []struct {
+		name        string
+		initial     meterIDs
+		full        meterIDs
+		fnn         string
+		wantRetract bool
+	}{
+		{"same pair", meterIDs{"0303", "0404"}, meterIDs{"0303", "0404"}, "", true},
+		{"server gains device", meterIDs{"0303", ""}, meterIDs{"0303", "0404"}, "", true},
+		{"device gains server", meterIDs{"", "0404"}, meterIDs{"0303", "0404"}, "", true},
+		{"device gains FNN server", meterIDs{"", "0404"}, meterIDs{"0a014c475a010000007b", "0404"}, "LGZ-123", true},
+		{"different meter shares ID across types", meterIDs{"0303", ""}, meterIDs{"0505", "0303"}, "", false},
+		{"return to old meter", meterIDs{"", "0404"}, meterIDs{"0101", "0202"}, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newFakeMQTTClient()
+			m := newTestMQTTSink(c, "homeassistant")
+			var deliver mqtt.MessageHandler
+			c.subFunc = func(_ string, _ byte, handler mqtt.MessageHandler) mqtt.Token {
+				deliver = handler
+				handler(c, power)
+				return &fakeToken{}
+			}
+			publishMeterIDs(t, m, c, tt.initial.serverID, tt.initial.deviceID)
+			if msg, ok := c.message(power.topic); !ok || !msg.retain || msg.payload != "" {
+				t.Fatal("the previous meter's verified anchor was not retracted")
+			}
+			readings := []sml.Reading{
+				{Name: "server_id", Raw: tt.full.serverID}, {Name: "device_id", Raw: tt.full.deviceID}, {Name: "power_total", Value: 9},
+			}
+			if tt.fnn != "" {
+				readings = append(readings, sml.Reading{Name: "meter_serial", Raw: tt.fnn})
+			}
+			if err := m.Publish(t.Context(), readings); err != nil {
+				t.Fatal(err)
+			}
+			deliver(c, energy)
+			if err := m.Publish(t.Context(), readings); err != nil {
+				t.Fatal(err)
+			}
+			if !tt.wantRetract {
+				assertUntouched(t, c, energy.topic)
+			} else if msg, ok := c.message(energy.topic); !ok || !msg.retain || msg.payload != "" {
+				t.Fatal("orphaned energy config after its verified anchor was retracted")
+			}
+		})
+	}
+}
+
+func TestColdFNNIdentificationRetiresConfirmedGlobalRawTopics(t *testing.T) {
+	const raw = "0a014c475a010000007b"
+	const serial = "LGZ-123"
+	power := historicRawConfig(t, "power_total", raw, raw, raw)
+	energy := historicRawConfig(t, "energy_import_total", raw, raw, raw)
 	c := newFakeMQTTClient()
 	m := newTestMQTTSink(c, "homeassistant")
-	var deliver mqtt.MessageHandler
-	c.subFunc = func(_ string, _ byte, handler mqtt.MessageHandler) mqtt.Token {
-		deliver = handler
-		handler(c, power)
-		return &fakeToken{}
+	replayConfigs(c, power, energy)
+	if err := m.Publish(t.Context(), []sml.Reading{
+		{Name: "server_id", Raw: raw}, {Name: "device_id", Raw: raw}, {Name: "meter_serial", Raw: serial},
+		{Name: "power_total", Value: 9}, {Name: "energy_import_total", Value: 200},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	publishMeterIDs(t, m, c, "0303", "0404")
-	if msg, ok := c.message(power.topic); !ok || !msg.retain || msg.payload != "" {
-		t.Fatal("the previous meter's verified anchor was not retracted")
+	if id := publishedState(t, c, m.prefix+"/readings")["meter_serial"]; id != serial {
+		t.Fatalf("readings attributed to %v, want %s", id, serial)
 	}
-	deliver(c, energy)
-	publishMeterIDs(t, m, c, "0303", "0404")
-	if msg, ok := c.message(energy.topic); !ok || !msg.retain || msg.payload != "" {
-		t.Fatal("orphaned energy config after its verified anchor was retracted")
+	for _, old := range []*fakeMQTTMessage{power, energy} {
+		if msg, ok := c.message(old.topic); !ok || !msg.retain || msg.payload != "" {
+			t.Errorf("superseded raw config retained on %s", old.topic)
+		}
 	}
+	assertConfigGuard(t, retainedPower(t, c, serial), m.prefix+"/readings", serial)
 }
 
 func TestReplacementSingletonSharingOtherTypeLiteral(t *testing.T) {
