@@ -429,8 +429,13 @@ func validateConfig(cfg botConfig) error {
 	if cfg.metricsInterval < 0 {
 		return fmt.Errorf("--metrics-interval cannot be negative, got %s", cfg.metricsInterval)
 	}
-	if cfg.haDiscovery && strings.TrimSpace(cfg.haDiscoveryPrefix) == "" {
-		return errors.New("--ha-discovery-prefix cannot be empty when --ha-discovery is enabled")
+	if cfg.haDiscovery {
+		if strings.TrimSpace(cfg.haDiscoveryPrefix) == "" || strings.TrimRight(cfg.haDiscoveryPrefix, "/") == "" {
+			return errors.New("--ha-discovery-prefix cannot be blank or consist only of slashes when --ha-discovery is enabled")
+		}
+		if strings.ContainsAny(cfg.haDiscoveryPrefix, "+#") {
+			return errors.New("--ha-discovery-prefix cannot contain MQTT wildcards (+ or #)")
+		}
 	}
 	if cfg.mqttHost != "" {
 		if cfg.mqttPort <= 0 || cfg.mqttPort > 65535 {
@@ -438,6 +443,9 @@ func validateConfig(cfg botConfig) error {
 		}
 		if strings.TrimSpace(cfg.mqttTopic) == "" {
 			return errors.New("--mqtt-topic cannot be empty when --mqtt-host is set")
+		}
+		if strings.ContainsAny(cfg.mqttTopic, "+#") {
+			return errors.New("--mqtt-topic cannot contain MQTT wildcards (+ or #)")
 		}
 		if strings.TrimSpace(cfg.mqttClientID) == "" {
 			return errors.New("--mqtt-client-id cannot be empty when --mqtt-host is set")

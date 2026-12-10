@@ -133,9 +133,21 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	return body, nil
 }
 
-// FetchTelegrams selects an endpoint by its decoded readings. Unknown firmware
-// routes may answer HTTP 200 with a UI page or an error document.
+// TelegramCapture holds the original HTTP body and the telegrams decoded from it.
+type TelegramCapture struct {
+	Endpoint  string
+	Payload   []byte
+	Telegrams [][]sml.Reading
+}
+
 func (c *Client) FetchTelegrams(ctx context.Context) ([][]sml.Reading, error) {
+	capture, err := c.FetchTelegramCapture(ctx)
+	return capture.Telegrams, err
+}
+
+// FetchTelegramCapture selects an endpoint by its decoded readings. Unknown firmware
+// routes may answer HTTP 200 with a UI page or an error document.
+func (c *Client) FetchTelegramCapture(ctx context.Context) (TelegramCapture, error) {
 	candidates := [2]string{"/node_data.json", "/data.json"}
 	c.mu.Lock()
 	if c.dataEndpoint == candidates[1] {
@@ -149,11 +161,11 @@ func (c *Client) FetchTelegrams(ctx context.Context) ([][]sml.Reading, error) {
 		body, err := c.get(ctx, url)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return TelegramCapture{}, ctx.Err()
 			}
 			routeErrors = append(routeErrors, err)
 			if !errors.Is(err, ErrNotFound) && !errors.Is(err, errInvalidResponseBody) {
-				return nil, errors.Join(routeErrors...)
+				return TelegramCapture{}, errors.Join(routeErrors...)
 			}
 			continue
 		}
@@ -170,7 +182,7 @@ func (c *Client) FetchTelegrams(ctx context.Context) ([][]sml.Reading, error) {
 		c.mu.Lock()
 		c.dataEndpoint = ep
 		c.mu.Unlock()
-		return frames, nil
+		return TelegramCapture{Endpoint: ep, Payload: body, Telegrams: frames}, nil
 	}
-	return nil, errors.Join(routeErrors...)
+	return TelegramCapture{}, errors.Join(routeErrors...)
 }

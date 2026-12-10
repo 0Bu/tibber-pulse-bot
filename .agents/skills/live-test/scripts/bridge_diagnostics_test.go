@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/0Bu/tibber-pulse-bot/internal/pulse"
 )
@@ -55,4 +56,26 @@ func TestBridgeDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("Metrics:  %s", data)
+
+	if path := os.Getenv("LIVE_TEST_SML_CAPTURE"); path != "" {
+		writePollCapture(t, c, path)
+	}
+}
+
+func writePollCapture(t *testing.T, c *pulse.Client, path string) {
+	t.Helper()
+	for attempt := 1; attempt <= 5; attempt++ {
+		capture, err := c.FetchTelegramCapture(t.Context())
+		if err == nil {
+			if err := os.WriteFile(path, capture.Payload, 0600); err != nil {
+				t.Fatalf("write HTTP capture: %v", err)
+			}
+			t.Logf("HTTP data: %s (%d bytes, %d telegrams)", capture.Endpoint, len(capture.Payload), len(capture.Telegrams))
+			return
+		}
+		if pulse.IsPermanent(err) || attempt == 5 {
+			t.Fatalf("HTTP poll: %v", err)
+		}
+		time.Sleep(time.Second)
+	}
 }

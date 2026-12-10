@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the live diagnostics preflight and both bot subprocess checks.
+# Exercise the HTTP preflight, SML inspection and both bot subprocess checks.
 set -euo pipefail
 
 tmp=$(mktemp -d)
@@ -14,12 +14,18 @@ root = pathlib.Path(sys.argv[1])
 class Bridge(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path not in ("/status.json", "/nodes.json", "/node_metrics.json", "/metrics.json"):
+        if path not in ("/status.json", "/nodes.json", "/node_metrics.json", "/metrics.json", "/node_data.json", "/data.json"):
             self.send_error(404)
             return
         response = root / path[1:]
         status_file = response.with_suffix(".status")
-        self.send_response(int(status_file.read_text()) if status_file.exists() else 200)
+        statuses = status_file.read_text().split() if status_file.exists() else ["200"]
+        if len(statuses) > 1:
+            status_file.write_text(" ".join(statuses[1:]))
+        if path in ("/node_data.json", "/data.json"):
+            with (root / "poll.log").open("a") as log:
+                print(path, file=log)
+        self.send_response(int(statuses[0]))
         self.end_headers()
         self.wfile.write(response.read_bytes())
 
@@ -38,6 +44,19 @@ for _ in {1..100}; do
 done
 bridge_host="127.0.0.1:$(cat "$tmp/port")"
 export PATH="$tmp:$PATH"
+fixture=internal/sml/testdata/power-minus-one.sml
+MODERN_DATA="$fixture" LEGACY_DATA="$fixture"
+MODERN_DATA_HTTP=200 LEGACY_DATA_HTTP=200
+python3 - "$tmp" "$fixture" <<'PAYLOADS'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+frame = pathlib.Path(sys.argv[2]).read_bytes()
+(root / "hex.txt").write_text(frame.hex())
+(root / "limit.sml").write_bytes(frame.ljust(1024 * 1024, b"\0"))
+(root / "oversized.sml").write_bytes(frame.ljust(1024 * 1024 + 1, b"\0"))
+PAYLOADS
+export TEST_INSPECT_BIN="$tmp/real-sml-inspect"
+go build -o "$TEST_INSPECT_BIN" ./cmd/sml-inspect
 export LIVE_TEST_SKIP_MQTT=0
 LIVE_STATUS='{"wifi_status":{"rssi":-60}}'
 LIVE_NODES='{"node_id":1,"available":true}'
@@ -58,11 +77,10 @@ go() {
   if [[ $1 == test ]]; then command go "$@"; return; fi
   [[ $1 == build && $2 == -o ]] || return 1
   if [[ $3 == */sml-inspect ]]; then
-    cat > "$3" <<'INSPECT'
-#!/bin/sh
-echo '[{"Name":"server_id","Raw":"fixture-meter"}]'
-INSPECT
-    chmod +x "$3"
+    if [[ -n "${EXPECTED_CAPTURE:-}" ]]; then
+      cmp "$EXPECTED_CAPTURE" "${3%/*}/telegram.bin" || return 1
+    fi
+    cp "$TEST_INSPECT_BIN" "$3"
   fi
 }
 python3() {
@@ -105,6 +123,11 @@ check() {
   printf '%s' "$LEGACY_METRICS" > "$tmp/metrics.json"
   printf '%s' "$MODERN_HTTP" > "$tmp/node_metrics.status"
   printf '%s' "$LEGACY_HTTP" > "$tmp/metrics.status"
+  cp "$MODERN_DATA" "$tmp/node_data.json"
+  cp "$LEGACY_DATA" "$tmp/data.json"
+  printf '%s' "$MODERN_DATA_HTTP" > "$tmp/node_data.status"
+  printf '%s' "$LEGACY_DATA_HTTP" > "$tmp/data.status"
+  : > "$tmp/poll.log"
   LIVE_TEST_REQUIRE_PUSH=$strict STDOUT_TRANSPORT=$stdout_transport MQTT_TRANSPORT=$mqtt_transport \
     bash .agents/skills/live-test/scripts/run_live_test.sh "$bridge_host" placeholder > "$tmp/log" 2>&1 || result=$?
   if [[ $result != "$want" ]]; then
@@ -113,6 +136,10 @@ check() {
     exit 1
   fi
   grep -Fq "${5:-$default_metrics}" "$tmp/log" || { cat "$tmp/log" >&2; return 1; }
+  if [[ -n "${EXPECTED_ROUTES:-}" && "$(paste -sd' ' "$tmp/poll.log")" != "$EXPECTED_ROUTES" ]]; then
+    cat "$tmp/poll.log" >&2
+    return 1
+  fi
 }
 
 default_metrics='Metrics:  {"temperature":22}'
@@ -148,4 +175,17 @@ LIVE_STATUS='{"wifi_status":{"rssi":-60.5}}' check 1 push push 1 'WiFi status:'
 MQTT_DIAGNOSTICS='{"wifi_rssi":0,"bridge_available":false,"corrupt_readings":0}' check 1 push push 0
 MQTT_DIAGNOSTICS='{"wifi_rssi":0,"bridge_available":false,"corrupt_readings":1.5}' \
   check 1 push push 1 'Missing or incomplete diagnostics JSON'
+for denied in 401 403; do
+  MODERN_DATA_HTTP=$denied EXPECTED_ROUTES=/node_data.json check 1 push push 1 "HTTP $denied"
+done
+MODERN_DATA_HTTP=404 EXPECTED_ROUTES='/node_data.json /data.json' \
+  check 1 push push 0 'HTTP data: /data.json'
+MODERN_DATA_HTTP='503 200' EXPECTED_ROUTES='/node_data.json /node_data.json' \
+  check 1 push push 0 'HTTP data: /node_data.json'
+MODERN_DATA="$tmp/hex.txt" EXPECTED_ROUTES='/node_data.json /data.json' \
+  check 1 push push 0 'HTTP data: /data.json'
+MODERN_DATA="$tmp/limit.sml" EXPECTED_CAPTURE="$tmp/limit.sml" EXPECTED_ROUTES=/node_data.json \
+  check 1 push push 0 'HTTP data: /node_data.json (1048576 bytes'
+MODERN_DATA="$tmp/oversized.sml" EXPECTED_CAPTURE="$fixture" EXPECTED_ROUTES='/node_data.json /data.json' \
+  check 1 push push 0 'HTTP data: /data.json'
 echo "Live-test transport checks passed."

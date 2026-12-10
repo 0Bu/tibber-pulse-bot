@@ -12,8 +12,12 @@ helm install tibber-pulse-bot ./chart \
   --set pulse.host=192.168.107.118 --set pulse.password=XXXX-XXXX \
   --set mqtt.host=mosquitto.default.svc.cluster.local
 
-# 2. SealedSecret ciphertext (kubeseal --raw; strict name = fullnameOverride or release name, ≤63 chars, no trailing [-.])
-helm install tibber-pulse-bot ./chart \
+# 2. SealedSecret (requires the Sealed Secrets controller)
+RELEASE=tibber-pulse-bot
+NAMESPACE=default
+CIPHER=$(printf '%s' "${TIBBER_PULSE_PASSWORD:?set the bridge password}" | kubeseal --raw \
+  --scope strict --name "$RELEASE" --namespace "$NAMESPACE")
+helm install "$RELEASE" ./chart --namespace "$NAMESPACE" \
   --set pulse.host=192.168.107.118 --set-string pulse.sealedSecret.encryptedPassword="$CIPHER" \
   --set mqtt.host=mosquitto.default.svc.cluster.local
 
@@ -23,7 +27,7 @@ helm install tibber-pulse-bot ./chart \
   --set mqtt.host=mosquitto.default.svc.cluster.local
 ```
 
-Set `pulse.sealedSecret.scope` (`namespace-wide` / `cluster-wide`) if not sealed with `--scope strict`.
+Strict sealing binds the ciphertext to the destination namespace and Secret name. The chart uses `fullnameOverride` or the release name, truncates it to 63 characters, then removes trailing hyphens and dots. For `namespace-wide` or `cluster-wide` sealing, set `pulse.sealedSecret.scope` to match.
 
 ## Operations
 
@@ -50,7 +54,7 @@ Set `pulse.sealedSecret.scope` (`namespace-wide` / `cluster-wide`) if not sealed
 | `mqtt.clientID` | release/namespace-derived | MQTT client ID override |
 | `mode` | `push` | `push` (WebSocket) or `poll` (HTTP) |
 | `pollInterval` | `10s` | Poll cadence (poll mode and push→poll fallback) |
-| `wsIdleTimeout` | `60s` | HTTP poll probe timeout without usable WS frames (`0` disables) |
+| `wsIdleTimeout` | `60s` | Time without usable WebSocket readings before probing HTTP (first probe after at most 15s, `0` disables timed probes) |
 | `reconnectDelay` | `100ms` | Delay before WS reconnect |
 | `quiet` | `false` | Suppress per-update stdout line |
 | `verbose` | `false` | Log every WS reconnect |

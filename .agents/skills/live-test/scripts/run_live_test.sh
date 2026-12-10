@@ -50,35 +50,22 @@ fi
 
 # 2. Query Diagnostics Endpoints
 echo ""
-echo "[2/5] Querying bridge status, nodes, and metrics..."
+echo "[2/5] Querying bridge diagnostics and capturing HTTP meter data..."
 # Use the same node selection, typed fields and fallback rules as the bot.
-LIVE_TEST_BRIDGE_HOST="$BRIDGE_IP" LIVE_TEST_NODE_ID="$NODE_ID" \
+TMP_SML="$work/telegram.bin"
+LIVE_TEST_BRIDGE_HOST="$BRIDGE_IP" LIVE_TEST_NODE_ID="$NODE_ID" LIVE_TEST_SML_CAPTURE="$TMP_SML" \
   go test -count=1 -v ./.agents/skills/live-test/scripts
 
 # 3. SML Telegram Decoding via sml-inspect
 echo ""
-echo "[3/5] Polling binary SML telegram and decoding with sml-inspect..."
-TMP_SML="$work/telegram.bin"
+echo "[3/5] Decoding the HTTP capture with sml-inspect..."
 go build -o "$work/sml-inspect" ./cmd/sml-inspect
-DECODED_OUTPUT=""
-for attempt in {1..5}; do
-  for endpoint in node_data.json data.json; do
-    if bridge_curl -fsS "http://${BRIDGE_IP}/${endpoint}?node_id=${NODE_ID}" -o "$TMP_SML" &&
-       DECODED_OUTPUT=$("$work/sml-inspect" -file "$TMP_SML" -json 2>/dev/null); then
-      break 2
-    fi
-  done
-  sleep 1
-done
-if [[ -z "$DECODED_OUTPUT" ]]; then
-  echo "No decodable SML telegram from the bridge" >&2
-  exit 1
-fi
+DECODED_OUTPUT=$("$work/sml-inspect" -file "$TMP_SML" -json)
 IDENTITY=$(jq -er '
   [ .[] | select(.Name == "meter_serial" or .Name == "server_id" or .Name == "device_id")
     | .Raw | strings | select(length > 0) ] | first // empty' <<< "$DECODED_OUTPUT")
 [[ -n "$IDENTITY" ]] || { echo "SML telegram has no meter identifier" >&2; exit 1; }
-echo "  ✓ SML telegram decoded from $endpoint; meter identifier $IDENTITY"
+echo "  ✓ HTTP meter data decoded; meter identifier $IDENTITY"
 
 # 4. Live WebSocket Push Stream Test
 echo ""

@@ -152,6 +152,8 @@ func unitSymbol(u uint8) string {
 		return "Hz"
 	case 0x09:
 		return "°C"
+	case 0x08:
+		return "°"
 	case 0x07:
 		return "s"
 	case 0x06:

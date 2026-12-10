@@ -668,6 +668,7 @@ func TestStaleCleanupRetriesWithoutOrphaningHistoricSensors(t *testing.T) {
 func TestLateLegacySensorAfterConfirmedAnchorRetraction(t *testing.T) {
 	power := historicRawConfig(t, "power_total", "0101", "0101", "0202")
 	energy := historicRawConfig(t, "energy_import_total", "0101", "0101", "0202")
+	const fnnID = "0a014c475a010000007b"
 	for _, tt := range []struct {
 		name        string
 		initial     meterIDs
@@ -678,7 +679,10 @@ func TestLateLegacySensorAfterConfirmedAnchorRetraction(t *testing.T) {
 		{"same pair", meterIDs{"0303", "0404"}, meterIDs{"0303", "0404"}, "", true},
 		{"server gains device", meterIDs{"0303", ""}, meterIDs{"0303", "0404"}, "", true},
 		{"device gains server", meterIDs{"", "0404"}, meterIDs{"0303", "0404"}, "", true},
-		{"device gains FNN server", meterIDs{"", "0404"}, meterIDs{"0a014c475a010000007b", "0404"}, "LGZ-123", true},
+		{"device gains FNN server", meterIDs{"", "0404"}, meterIDs{fnnID, "0404"}, "LGZ-123", true},
+		{"full pair gains FNN serial", meterIDs{fnnID, fnnID}, meterIDs{fnnID, fnnID}, "LGZ-123", true},
+		{"FNN server matches but device changed", meterIDs{fnnID, fnnID}, meterIDs{fnnID, "0404"}, "LGZ-123", false},
+		{"device matches but FNN server changed", meterIDs{"0303", "0404"}, meterIDs{fnnID, "0404"}, "LGZ-123", false},
 		{"different meter shares ID across types", meterIDs{"0303", ""}, meterIDs{"0505", "0303"}, "", false},
 		{"return to old meter", meterIDs{"", "0404"}, meterIDs{"0101", "0202"}, "", false},
 	} {
