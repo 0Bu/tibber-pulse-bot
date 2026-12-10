@@ -78,10 +78,17 @@ func transportBody(wire []byte) (body, remaining []byte, err error) {
 			// count or checksum. Leave that whole start for the next scan.
 			pad := int(marker[5])
 			validPad := pad <= 3 && pad <= len(body)
+			crcEnd := len(wire) - len(suffix) + 6
+			validChecksum := func() bool {
+				return gosml.Crc16Calculate(wire[:crcEnd], crcEnd) == binary.BigEndian.Uint16(marker[6:])
+			}
+			// Some DZG meters pad an already aligned file with a full block.
+			if pad == 4 && len(body)%4 == 0 && bytes.HasSuffix(body, []byte{0, 0, 0, 0}) {
+				validPad = validChecksum()
+			}
 			for offset := 5; offset < len(marker); offset++ {
 				if bytes.HasPrefix(suffix[offset:], start) {
-					crcEnd := len(wire) - len(suffix) + 6
-					if validPad && gosml.Crc16Calculate(wire[:crcEnd], crcEnd) == binary.BigEndian.Uint16(marker[6:]) {
+					if validPad && validChecksum() {
 						return body[:len(body)-pad], suffix[offset:], errOverlappingFooter
 					}
 					return nil, suffix[offset:], io.ErrUnexpectedEOF
@@ -242,7 +249,7 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 			// The message trailer was decoded in full. A start immediately
 			// after it and the optional padding belongs to the next file.
 			rest := d.data
-			for pad := 0; pad < 3 && len(rest) > 0 && rest[0] == 0; pad++ {
+			for pad := 0; pad < 4 && len(rest) > 0 && rest[0] == 0; pad++ {
 				rest = rest[1:]
 			}
 			if bytes.HasPrefix(rest, start) {
@@ -349,6 +356,10 @@ func responseReadings(response field) ([]Reading, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e.Value.Typ == gosml.TYPELIST {
+			// A structured value such as SML_Time has no scalar Reading.
+			continue
+		}
 		r := entryToReading(e)
 		switch r.Name {
 		case "server_id":
@@ -404,6 +415,16 @@ func listEntry(item field) (gosml.ListEntry, error) {
 			return e, errors.New("invalid SML boolean")
 		}
 		e.Value.DataBoolean = value.data[0] != 0
+	case gosml.TYPELIST:
+		// SML_ListType is a CHOICE. Its fields were decoded before the
+		// message CRC was checked, so its extent is known.
+		if len(value.children) != 2 || value.children[1].kind == endOfMessage {
+			return e, errors.New("invalid SML list value")
+		}
+		tag := value.children[0]
+		if tag.kind != gosml.TYPEUNSIGNED || len(tag.data) != 1 {
+			return e, errors.New("invalid SML list value tag")
+		}
 	default:
 		return e, errors.New("unsupported SML value type")
 	}

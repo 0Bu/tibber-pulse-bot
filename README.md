@@ -278,13 +278,20 @@ Known OBIS values use these JSON field names:
 - `voltage_l1` / `l2` / `l3`, `current_l1` / `l2` / `l3`, `frequency`
 - `manufacturer` — 3-letter ASCII (e.g. `LGZ`)
 - `meter_serial` — the FNN serial (e.g. `LGZ-81199038`), or the source-specific identity described under Home Assistant discovery when only raw IDs are available
-- `server_id` — raw 10-byte FNN server-ID as hex (OBIS 1-0:96.1.0*255)
+- `server_id` — raw server identifier as hex (OBIS 1-0:96.1.0*255 or the SML response header)
 - `device_id` — equipment identifier (OBIS 1-0:0.0.9*255)
 
-The bot also reads a server ID supplied in the SML response header. Each complete
-telegram produces its own MQTT document, including when several arrive in one
-poll. Boolean OBIS values keep their JSON boolean type. An empty SML octet
-string is published as the JSON string `""`. Numeric zero is published as `0`.
+The server ID in the OBIS list takes precedence. When the list has neither a
+server ID nor an equipment ID, the bot uses the server ID from the response
+header and decodes its FNN serial if present. When the list has only an
+equipment ID, the bot publishes it as `device_id` and also publishes the header
+as `server_id` if the two match byte for byte.
+
+Each complete telegram with readings produces its own MQTT document, including
+when several arrive in one poll. Boolean OBIS values keep their JSON boolean
+type. An empty SML octet string is published as the JSON string `""`. Numeric
+zero is published as `0`. The bot omits structured values such as `SML_Time`
+and publishes the other readings in the same list.
 
 Unknown OBIS codes remain available in the readings payload's nested `obis`
 object instead of creating arbitrary topics:
