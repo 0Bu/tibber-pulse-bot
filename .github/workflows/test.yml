@@ -25,20 +25,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    outputs:
-      image_changed: ${{ steps.image.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
-      - name: Identify changes to the released image
-        id: image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          changed=$(scripts/release-inputs-changed.sh "$BEFORE" "$GITHUB_SHA")
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -134,7 +122,7 @@ jobs:
 
   release:
     needs: [test, helm]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.image_changed == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
       actions: write

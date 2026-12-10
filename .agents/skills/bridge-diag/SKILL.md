@@ -56,7 +56,7 @@ curl -i -N -u "admin:$TIBBER_PULSE_PASSWORD" \
   -H "Connection: Upgrade" \
   -H "Upgrade: websocket" \
   -H "Sec-WebSocket-Version: 13" \
-  -H "Sec-WebSocket-Key: SGVsbG8sIHdvcmxkIQ==" \
+  -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" \
   "http://<bridge-ip>/ws"
 ```
 

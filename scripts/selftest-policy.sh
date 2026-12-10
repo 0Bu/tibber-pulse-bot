@@ -436,7 +436,7 @@ expect 0 "second page of commits was read" grep -q 'commits?per_page=100&page=2$
 printf '[]' > "$t/api-files-second"
 expect 2 "missing second page of files blocks a merge" api_merge
 
-# The release decision covers the push range, not just HEAD's last commit.
+# The image input comparison covers the full range from its specified baseline.
 input_repo="$t/release-inputs"
 fixture_init "$input_repo"
 inputs_are() {
@@ -454,7 +454,7 @@ fixture_commit "$input_repo" "image code"
 echo more >> "$input_repo/README.md"
 fixture_commit "$input_repo" "documentation"
 expect 0 "multi-commit push ending with documentation still releases code" inputs_are HEAD~2 HEAD true
-expect 0 "separate docs push after code has no release" inputs_are HEAD^ HEAD false
+expect 0 "docs alone do not change the image" inputs_are HEAD^ HEAD false
 expect 0 "new main branch checks its initial tree" inputs_are 0000000000000000000000000000000000000000 HEAD true
 git -C "$input_repo" mv internal/sml/parse.go cmd/sml-inspect/parse.go
 fixture_commit "$input_repo" "move code out of the image"
@@ -478,15 +478,75 @@ release_is() {
   result=$(release "$1") && [[ "$result" = "$2" ]]
 }
 first=$(git -C "$release_repo" rev-parse HEAD)
+expect 0 "no initial tag for an empty image tree" release_is "$first" ""
+printf 'package meter\n\nconst reading = 1\n' > "$release_repo/meter.go"
+cat > "$release_repo/meter_test.go" <<'EOF'
+package meter
+
+import "testing"
+
+func TestReading(t *testing.T) {
+	if reading != 1 {
+		t.Fatal(reading)
+	}
+}
+EOF
+fixture_commit "$release_repo" "initial image"
+first=$(git -C "$release_repo" rev-parse HEAD)
+git -C "$release_repo" push -q origin main
 expect 0 "initial release tag" release_is "$first" v0.1.0
-git -C "$release_repo" commit -q --allow-empty -m "delayed release"
+replace_in_file() { sed -i.bak "$1" "$2" && rm -f "$2.bak"; }
+replace_in_file 's/reading = 1/reading = 42/' "$release_repo/meter.go"
+fixture_commit "$release_repo" "image change with failing checks"
 older=$(git -C "$release_repo" rev-parse HEAD)
-git -C "$release_repo" commit -q --allow-empty -m "newer release"
+replace_in_file 's/reading != 1/reading != 42/' "$release_repo/meter_test.go"
+fixture_commit "$release_repo" "fix only the test"
 newer=$(git -C "$release_repo" rev-parse HEAD)
-expect 0 "release a descendant of the latest tag" release_is "$newer" v0.1.1
+git -C "$release_repo" push -q origin main
+expect 0 "green test-only fix releases the pending image change" release_is "$newer" v0.1.1
+expect 0 "recovery tag points at the tested SHA" test "$(git --git-dir="$t/release-origin" rev-parse refs/tags/v0.1.1)" = "$newer"
 expect 0 "retry missing dispatch for original tag" release_is "$first" v0.1.0
 expect 0 "superseded untagged commit yields no dispatch" release_is "$older" ""
+echo documentation > "$release_repo/README.md"
+mkdir "$release_repo/chart"
+echo 'tag: 0.1.1' > "$release_repo/chart/values.yaml"
+fixture_commit "$release_repo" "update release pins and documentation"
+expect 0 "pin and documentation push after release yields no dispatch" release_is HEAD ""
+echo 'const temporary = 7' >> "$release_repo/meter.go"
+fixture_commit "$release_repo" "unreleased change"
+temporary=$(git -C "$release_repo" rev-parse HEAD)
+git -C "$release_repo" checkout "$newer" -- meter.go
+fixture_commit "$release_repo" "revert unreleased change"
+git -C "$release_repo" push -q origin main
+expect 0 "reverted image inputs yield no dispatch" release_is HEAD ""
+expect 0 "late green run cannot publish a reverted change" release_is "$temporary" ""
 expect 1 "superseded commit did not consume the next tag" git -C "$release_repo" show-ref --verify --quiet refs/tags/v0.1.2
+echo 'const next = 9' >> "$release_repo/meter.go"
+fixture_commit "$release_repo" "competing tag push"
+candidate=$(git -C "$release_repo" rev-parse HEAD)
+echo more >> "$release_repo/README.md"
+fixture_commit "$release_repo" "later documentation push"
+git -C "$release_repo" push -q origin main
+git --git-dir="$t/release-origin" update-ref refs/tags/v0.1.2 "$newer"
+expect 1 "racing tag creation rejects conflicting revision" release "$candidate"
+expect 0 "conflict preserves remote release tag" test "$(git --git-dir="$t/release-origin" rev-parse refs/tags/v0.1.2)" = "$newer"
+expect 1 "rejected push leaves no local candidate tag" git -C "$release_repo" show-ref --verify --quiet refs/tags/v0.1.2
+git --git-dir="$t/release-origin" update-ref -d refs/tags/v0.1.2 "$newer"
+expect 0 "later docs allow release of the original checked image" release_is "$candidate" v0.1.2
+expect 0 "later docs do not release that image twice" release_is HEAD ""
+replace_in_file 's/reading = 42/reading = 2/' "$release_repo/meter.go"
+replace_in_file 's/reading != 42/reading != 2/' "$release_repo/meter_test.go"
+fixture_commit "$release_repo" "tested image change"
+green=$(git -C "$release_repo" rev-parse HEAD)
+replace_in_file 's/reading = 2/reading = 3/' "$release_repo/meter.go"
+fixture_commit "$release_repo" "later code breaks the test"
+git -C "$release_repo" push -q origin main
+expect 0 "a later failing push leaves the prior green code releasable" release_is "$green" v0.1.3
+expect 0 "the new tag selects the green SHA" test "$(git --git-dir="$t/release-origin" rev-parse refs/tags/v0.1.3)" = "$green"
+git -C "$release_repo" checkout -qb unmerged
+echo 'const local = 8' >> "$release_repo/meter.go"
+fixture_commit "$release_repo" "unmerged image change"
+expect 1 "reject commit outside current main history" release HEAD
 git -C "$release_repo" checkout -qb divergent "$first"
 git -C "$release_repo" commit -q --allow-empty -m "diverged release history"
 expect 1 "reject divergent commit history" release HEAD

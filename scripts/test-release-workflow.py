@@ -22,9 +22,14 @@ assert {"test", "helm"} <= set(call["needs"])
 assert set(call["if"].split(" && ")) == {
     "github.event_name == 'push'",
     "github.ref == 'refs/heads/main'",
-    "needs.test.outputs.image_changed == 'true'",
 }
 assert checks["permissions"] == {"contents": "read"}
-assert checks["jobs"]["test"]["outputs"]["image_changed"] == "${{ steps.image.outputs.changed }}"
 assert call["permissions"] == {"contents": "write", "actions": "write"}
+assert release["concurrency"] == {"group": "release", "queue": "max"}
+tag_steps = release["jobs"]["tag"]["steps"]
+assert tag_steps[0]["with"]["fetch-depth"] == "0"
+assert 'scripts/release-tag.sh "$GITHUB_SHA"' in next(s["run"] for s in tag_steps if s.get("id") == "tag")
+dispatch = next(s for s in tag_steps if "github-script@" in s.get("uses", ""))
+assert dispatch["if"] == "steps.tag.outputs.tag != ''"
+assert "expected_commit: context.sha" in dispatch["with"]["script"]
 print("Release workflow gate verified")

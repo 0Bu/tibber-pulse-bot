@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -15,7 +16,10 @@ import (
 	gosml "github.com/andig/gosml"
 )
 
-func buildSampleSMLFrame() []byte {
+func buildSampleSMLFrame(powerValue ...byte) []byte {
+	if len(powerValue) == 0 {
+		powerValue = []byte{0x63, 0x01, 0x2C} // 300 W
+	}
 	msg := []byte{
 		0x76,
 		0x01,
@@ -43,13 +47,9 @@ func buildSampleSMLFrame() []byte {
 		0x01,
 		0x62, 0x1B,
 		0x52, 0x00,
-		0x63, 0x01, 0x2C,
-		0x01,
-		0x01,
-		0x01,
-		0x63, 0x00, 0x00,
-		0x00,
 	}
+	msg = append(msg, powerValue...)
+	msg = append(msg, 0x01, 0x01, 0x01, 0x63, 0x00, 0x00, 0x00)
 	crc := gosml.Crc16Calculate(msg[:len(msg)-4], len(msg)-4)
 	msg[len(msg)-3] = byte(crc >> 8)
 	msg[len(msg)-2] = byte(crc & 0xFF)
@@ -95,6 +95,54 @@ func TestSMLInspectHexDecode(t *testing.T) {
 	}
 	if readings[3].Name != "power_total" || readings[3].Value != 300 {
 		t.Errorf("power_total = %+v, want 300", readings[3])
+	}
+}
+
+func TestRunTypedValues(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		wire  []byte
+		field string
+		value any
+		text  string
+	}{
+		{"empty octets", []byte{0x01}, "Raw", "", `""`},
+		{"numeric zero", []byte{0x62, 0}, "Value", float64(0), "0.000 W"},
+		{"boolean false", []byte{0x42, 0}, "Bool", false, "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := hex.EncodeToString(buildSampleSMLFrame(tc.wire...))
+			var stdout, stderr strings.Builder
+			if code := run([]string{"-hex", input}, nil, &stdout, &stderr); code != 0 {
+				t.Fatalf("table: %s", stderr.String())
+			}
+			if !strings.Contains(stdout.String(), tc.text) {
+				t.Fatalf("missing %q in table: %s", tc.text, stdout.String())
+			}
+			stdout.Reset()
+			if code := run([]string{"-hex", input, "-json"}, nil, &stdout, &stderr); code != 0 {
+				t.Fatalf("json: %s", stderr.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal([]byte(stdout.String()), &rows); err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range rows {
+				if row["Name"] != "power_total" {
+					continue
+				}
+				if got := row[tc.field]; got != tc.value {
+					t.Fatalf("%s = %#v, want %#v", tc.field, got, tc.value)
+				}
+				if tc.field == "Raw" {
+					if _, hasNumber := row["Value"]; hasNumber || row["EmptyOctets"] != true {
+						t.Fatalf("empty octet reading: %v", row)
+					}
+				}
+				return
+			}
+			t.Fatal("power_total missing from JSON")
+		})
 	}
 }
 
@@ -198,33 +246,6 @@ func TestRunCLI(t *testing.T) {
 		}
 		if !strings.Contains(stderr.String(), "error reading file") {
 			t.Errorf("unexpected stderr: %s", stderr.String())
-		}
-	})
-
-	t.Run("formats zero numeric reading as 0.000 in table output", func(t *testing.T) {
-		// Replace power_total value in frame with 0
-		frameZero := buildSampleSMLFrame()
-		// In buildSampleSMLFrame, 0x63, 0x01, 0x2C is value 300
-		for i := 0; i < len(frameZero)-3; i++ {
-			if frameZero[i] == 0x63 && frameZero[i+1] == 0x01 && frameZero[i+2] == 0x2C {
-				frameZero[i+1] = 0x00
-				frameZero[i+2] = 0x00
-				// Recalculate message CRC
-				msg := frameZero[8 : len(frameZero)-8]
-				crc := gosml.Crc16Calculate(msg[:len(msg)-4], len(msg)-4)
-				msg[len(msg)-3] = byte(crc >> 8)
-				msg[len(msg)-2] = byte(crc & 0xFF)
-				break
-			}
-		}
-		hexZero := hex.EncodeToString(frameZero)
-		var stdout, stderr strings.Builder
-		code := run([]string{"-hex", hexZero}, nil, &stdout, &stderr)
-		if code != 0 {
-			t.Fatalf("run returned %d, stderr: %s", code, stderr.String())
-		}
-		if !strings.Contains(stdout.String(), "0.000 W") {
-			t.Errorf("expected 0.000 W in output: %s", stdout.String())
 		}
 	})
 

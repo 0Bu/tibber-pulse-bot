@@ -37,6 +37,35 @@ func TestReadingState(t *testing.T) {
 	}
 }
 
+func TestEmptyOctetsRemainStrings(t *testing.T) {
+	readings := []sml.Reading{
+		{Name: "power_total", Unit: "W", EmptyOctets: true},
+		{Name: "power_l1", Unit: "W", Value: 0},
+		{Name: "power_l2", Unit: "W", Bool: ptr(false)},
+		{OBIS: "1-0:96.50.2*6", EmptyOctets: true},
+	}
+	state := readingState(readings)
+	if state["power_total"] != "" || state["power_l1"] != float64(0) || state["power_l2"] != false {
+		t.Fatalf("MQTT scalar types: %#v", state)
+	}
+	if got := state["obis"].(map[string]any)["1-0:96.50.2*6"]; got != "" {
+		t.Fatalf("unknown OBIS octets = %#v, want empty string", got)
+	}
+	var full, compact strings.Builder
+	if err := NewStdoutSink(&full).Publish(t.Context(), readings); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(full.String(), `1-0:96.50.2*6 = ""`) {
+		t.Fatalf("empty octets in stdout: %s", full.String())
+	}
+	if err := NewCompactStdoutSink(&compact).Publish(t.Context(), readings); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(compact.String(), `P="" P1=0.000W P2=false`) {
+		t.Fatalf("compact output: %s", compact.String())
+	}
+}
+
 func TestDiagnosticStateIsReduced(t *testing.T) {
 	var status pulse.Status
 	status.WiFi.RSSI = ptr(-55)
@@ -469,7 +498,7 @@ func TestMeterSerialTransitionReannouncesDiscovery(t *testing.T) {
 		t.Fatalf("Publish 1: %v", err)
 	}
 
-	topicOld := "homeassistant/sensor/tibber_pulse_010203040506070809_power_total/config"
+	topicOld := powerConfig(rawKey("010203040506070809", ""))
 	if _, ok := client.message(topicOld); !ok {
 		t.Fatalf("expected discovery on %s", topicOld)
 	}
@@ -804,11 +833,11 @@ func TestMeterHandoverRetriesUnacknowledgedRetraction(t *testing.T) {
 	if m.device.MeterSerial != "bbb" {
 		t.Fatalf("replacement non-FNN meter tracked as %q", m.device.MeterSerial)
 	}
-	topic := discovery.ConfigTopic("homeassistant", "power_total", discovery.Sensors["power_total"], discovery.Device{MeterSerial: "aaa"})
+	topic := powerConfig(rawKey("aaa", ""))
 	if msg, ok := c.message(topic); !ok || msg.payload != "" || !msg.retain {
 		t.Fatal("old config not retracted")
 	}
-	if msg, _ := c.message("tibber/pulse/readings"); !strings.Contains(msg.payload, `"meter_serial":"bbb"`) {
+	if msg, _ := c.message("tibber/pulse/readings"); !strings.Contains(msg.payload, rawKey("bbb", "")) {
 		t.Fatalf("missing fallback identity on state: %s", msg.payload)
 	}
 }
@@ -915,10 +944,10 @@ func TestMeterHandoverRetriesBeforeAnonymousReadings(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := publishedState(t, client.fakeMQTTClient, "tibber/pulse/readings")
-	if state["meter_serial"] != "0202" || state["energy_import_total"] != float64(11) {
+	if state["meter_serial"] != rawKey("0202", "") || state["energy_import_total"] != float64(11) {
 		t.Errorf("anonymous replacement reading attributed incorrectly: %v", state)
 	}
-	oldTopic := discovery.ConfigTopic("homeassistant", "energy_import_total", discovery.Sensors["energy_import_total"], discovery.Device{MeterSerial: "0101"})
+	oldTopic := discovery.ConfigTopic("homeassistant", "energy_import_total", discovery.Sensors["energy_import_total"], discovery.Device{RegistryID: rawKey("0101", "")})
 	if msg, ok := client.message(oldTopic); !ok || !msg.retain || msg.payload != "" {
 		t.Errorf("old config was not retracted: %#v", msg)
 	}
@@ -941,9 +970,13 @@ func TestUnlinkedMeterIDs(t *testing.T) {
 				}
 				return state
 			}
+			singleKey, pairKey := rawKey("0101", ""), rawKey("0101", "0202")
+			if tc.first == "device_id" {
+				singleKey, pairKey = rawKey("", "0101"), rawKey("0202", "0101")
+			}
 			first := sml.Reading{Name: tc.first, Raw: "0101"}
 			other := sml.Reading{Name: tc.other, Raw: "0202"}
-			if state := publish(400, first); state["meter_serial"] != "0101" {
+			if state := publish(400, first); state["meter_serial"] != singleKey {
 				t.Fatal(state)
 			}
 			for _, ids := range [][]sml.Reading{{other}, {other}, nil} {
@@ -959,10 +992,10 @@ func TestUnlinkedMeterIDs(t *testing.T) {
 				t.Fatalf("unverified diagnostics: %v", diagnostics)
 			}
 			// A co-observed known ID verifies the second ID as an alias.
-			if state := publish(401, first, other); state["meter_serial"] != "0101" {
+			if state := publish(401, first, other); state["meter_serial"] != pairKey {
 				t.Fatal(state)
 			}
-			if state := publish(402, other); state["meter_serial"] != "0101" {
+			if state := publish(402, other); state["meter_serial"] != pairKey {
 				t.Fatalf("verified alias lost: %v", state)
 			}
 		})
@@ -984,5 +1017,34 @@ func TestConflictingMeterIDAliases(t *testing.T) {
 	m.observeMeter(map[string]any{"server_id": "0101", "device_id": "0202"})
 	if m.identityUncertain || m.device.MeterSerial != "LGZ-1" {
 		t.Fatal("confirmed IDs did not restore association")
+	}
+}
+
+func TestLongRawIDsKeepMigratedEntityAfterReplay(t *testing.T) {
+	server, device := strings.Repeat("ab", 17), strings.Repeat("cd", 22)
+	config := historicRawConfig(t, "power_total", device, server, device)
+	for generation := range 3 {
+		c := newFakeMQTTClient()
+		m := newTestMQTTSink(c, "homeassistant")
+		replayConfigs(c, config)
+		if id := publishMeterIDs(t, m, c, server, device); id != rawKey(server, device) {
+			t.Fatalf("generation %d: unexpected state guard %v", generation, id)
+		}
+		config = retainedPower(t, c, device)
+		if !strings.Contains(string(config.payload), rawKey(server, device)) {
+			t.Fatalf("generation %d: legacy config missing scoped guard", generation)
+		}
+	}
+}
+
+func TestCompleteRawPairsSharingOneID(t *testing.T) {
+	c := newFakeMQTTClient()
+	m := newTestMQTTSink(c, "homeassistant")
+	for _, pair := range []meterIDs{{"0101", "0202"}, {"0101", "0303"}, {"0404", "0303"}, {"0101", "0202"}} {
+		want := rawKey(pair.serverID, pair.deviceID)
+		if got := publishMeterIDs(t, m, c, pair.serverID, pair.deviceID); got != want {
+			t.Fatalf("complete pair %+v published as %v, want %s", pair, got, want)
+		}
+		retainedPower(t, c, want)
 	}
 }

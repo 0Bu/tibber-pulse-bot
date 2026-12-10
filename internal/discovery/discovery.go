@@ -5,6 +5,10 @@
 package discovery
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -74,9 +78,46 @@ type Device struct {
 	MeterSerial  string // e.g. "LGZ-81199038" — used as device identifier
 	Manufacturer string // raw 3-letter mfg code (e.g. "LGZ")
 	BridgeHost   string // used for the bridge configuration link
-	// MeterIDLink records the typed raw IDs behind a fallback identity. A
-	// single additional identifier preserves their association across restarts.
-	MeterIDLink string
+	// RegistryID is set for new raw meters whose observation is scoped to the MQTT source.
+	RegistryID string
+	// EntitySerial preserves a verified pre-upgrade entity unique ID.
+	EntitySerial string
+}
+
+func (d Device) Identifier() string {
+	if d.RegistryID != "" {
+		return d.RegistryID
+	}
+	return d.MeterSerial
+}
+
+// Keep short identifiers readable. The sentinel is outside the encoded
+// alphabet, so a short literal cannot impersonate the digest of a long one.
+func compactToken(value, sentinel string) string {
+	if len(value) <= 32 {
+		return value
+	}
+	digest := sha256.Sum256([]byte(value))
+	return sentinel + hex.EncodeToString(digest[:16])
+}
+
+func RawToken(value string) string { return compactToken(value, "h") }
+
+func rawScope(prefix string) string {
+	encoded := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(prefix))
+	return "raw_" + compactToken(strings.ToLower(encoded), "0") + "_s"
+}
+
+// Raw identifiers are hex on the wire. The two labels distinguish single
+// typed identifiers from each other and from a complete physical pair.
+func RawIdentifier(prefix, server, device string) string {
+	return rawScope(prefix) + RawToken(server) + "_d" + RawToken(device)
+}
+
+func ParseRawIdentifier(id, prefix string) (server, device string, ok bool) {
+	pair, ok := strings.CutPrefix(id, rawScope(prefix))
+	server, device, split := strings.Cut(pair, "_d")
+	return server, device, ok && split && (server != "" || device != "") && !strings.ContainsAny(server+device, "_:")
 }
 
 // Config is the JSON payload we publish to
@@ -93,15 +134,19 @@ type EntityOptions struct {
 // BuildConfig produces the discovery payload for one reading or diagnostic.
 // All entities read one field from a shared JSON state topic.
 func BuildConfig(name string, spec SensorSpec, dev Device, stateTopic string, opts ...EntityOptions) Config {
-	uniqueID := fmt.Sprintf("tibber_pulse_%s_%s", sanitize(dev.MeterSerial), name)
+	uniqueID := fmt.Sprintf("tibber_pulse_%s_%s", sanitize(cmp.Or(dev.EntitySerial, dev.Identifier())), name)
+	displaySerial := dev.MeterSerial
+	if dev.RegistryID != "" && len(displaySerial) > 200 {
+		displaySerial = RawToken(displaySerial)
+	}
 	device := map[string]any{
-		"identifiers":  []string{dev.MeterSerial},
-		"name":         "Tibber Pulse " + dev.MeterSerial,
+		"identifiers":  []string{dev.Identifier()},
+		"name":         "Tibber Pulse " + displaySerial,
 		"manufacturer": manufacturerName(dev.Manufacturer),
 		"model":        "SML 1.04 meter",
 	}
-	if dev.MeterIDLink != "" {
-		device["identifiers"] = []string{dev.MeterSerial, dev.MeterIDLink}
+	if dev.RegistryID != "" {
+		device["serial_number"] = displaySerial
 	}
 	if dev.BridgeHost != "" {
 		device["configuration_url"] = "http://" + dev.BridgeHost + "/"
@@ -112,7 +157,7 @@ func BuildConfig(name string, spec SensorSpec, dev Device, stateTopic string, op
 		"unique_id":         uniqueID,
 		"default_entity_id": spec.component() + "." + uniqueID,
 		"state_topic":       stateTopic,
-		"value_template":    valueTemplate(name, spec, dev.MeterSerial),
+		"value_template":    valueTemplate(name, spec, dev.Identifier()),
 		"device":            device,
 	}
 	if len(opts) > 0 {
@@ -153,7 +198,7 @@ func valueTemplate(name string, spec SensorSpec, serial string) string {
 
 // ConfigTopic is where the discovery payload must be published.
 func ConfigTopic(discoveryPrefix, name string, spec SensorSpec, dev Device) string {
-	uniqueID := fmt.Sprintf("tibber_pulse_%s_%s", sanitize(dev.MeterSerial), name)
+	uniqueID := fmt.Sprintf("tibber_pulse_%s_%s", sanitize(cmp.Or(dev.EntitySerial, dev.Identifier())), name)
 	return fmt.Sprintf("%s/%s/%s/config",
 		strings.TrimRight(discoveryPrefix, "/"), spec.component(), uniqueID)
 }

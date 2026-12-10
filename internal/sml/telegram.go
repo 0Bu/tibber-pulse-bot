@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	escape = []byte{0x1b, 0x1b, 0x1b, 0x1b}
-	start  = []byte{0x1b, 0x1b, 0x1b, 0x1b, 1, 1, 1, 1}
+	escape             = []byte{0x1b, 0x1b, 0x1b, 0x1b}
+	start              = []byte{0x1b, 0x1b, 0x1b, 0x1b, 1, 1, 1, 1}
+	errMessageChecksum = errors.New("SML message checksum mismatch")
 )
 
 // ParseTelegrams keeps the readings from each complete transport frame together.
@@ -204,14 +205,27 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 	// can consume bytes beyond it before failing. Limit such repeated decoding
 	// to one extra pass over the size of the file.
 	replayBudget := len(body)
-	var beforeError []Reading
-	var firstErr error
+	var fallback []Reading
+	var fallbackRecovered bool
+	var fallbackErr error
 	for len(d.data) > 0 {
 		wire := d.data
 		entries, err := d.messageReadings(wire)
 		if err == nil {
 			readings = append(readings, entries...)
 			continue
+		}
+
+		if err == errMessageChecksum {
+			// The message trailer was decoded in full. A start immediately
+			// after it and the optional padding belongs to the next file.
+			rest := d.data
+			for pad := 0; pad < 3 && len(rest) > 0 && rest[0] == 0; pad++ {
+				rest = rest[1:]
+			}
+			if bytes.HasPrefix(rest, start) {
+				wire = rest
+			}
 		}
 
 		// Four surviving footer escapes followed by a new start look like
@@ -221,17 +235,19 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 		if next == 0 {
 			// At a message boundary this is an actual start. The preceding
 			// frame was incomplete even if the following one also fails.
-			firstErr, beforeError = io.ErrUnexpectedEOF, nil
-		} else if firstErr == nil {
-			firstErr, beforeError = err, readings
+			fallback, fallbackRecovered, fallbackErr = nil, false, io.ErrUnexpectedEOF
+		} else if len(readings) > 0 || fallbackErr == nil {
+			// A later frame can contain good readings before a damaged
+			// closing message. Keep their origin for overlap resolution.
+			fallback, fallbackRecovered, fallbackErr = readings, recovered, err
 		}
 		if next < 0 {
-			return beforeError, false, firstErr
+			return fallback, fallbackRecovered, fallbackErr
 		}
 		restart := wire[next+len(start):]
 		replayBudget -= max(0, len(restart)-len(d.data))
 		if replayBudget < 0 {
-			return beforeError, false, firstErr
+			return fallback, fallbackRecovered, fallbackErr
 		}
 		readings = nil
 		d.data = restart
@@ -261,7 +277,7 @@ func (d *decoder) messageReadings(wire []byte) ([]Reading, error) {
 	}
 	checksum, _ := crc.integer()
 	if gosml.Crc16Calculate(wire[:crcStart], crcStart) != uint16(checksum) {
-		return nil, errors.New("SML message checksum mismatch")
+		return nil, errMessageChecksum
 	}
 	messageBody := msg.children[3]
 	if messageBody.kind != gosml.TYPELIST || len(messageBody.children) != 2 {

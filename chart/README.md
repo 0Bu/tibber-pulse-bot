@@ -147,7 +147,7 @@ Top-level keys in `values.yaml`:
 | `mqtt.clientID` | release- and namespace-specific | MQTT client ID override |
 | `mode` | `push` | `push` (WebSocket) or `poll` (HTTP) |
 | `pollInterval` | `10s` | Poll cadence (poll mode, and push mode after its automatic fallback to poll) |
-| `wsIdleTimeout` | `60s` | Reconnect WS if no message arrives |
+| `wsIdleTimeout` | `60s` | Probe HTTP polling if no usable SML reading arrives on WebSocket. The first probe waits at most 15s. Set to 0 to disable timed probes. |
 | `reconnectDelay` | `100ms` | Delay before reconnecting after WS drop |
 | `quiet` | `false` | Suppress per-update stdout one-liner |
 | `verbose` | `false` | Verbose logging: log every WS reconnect |

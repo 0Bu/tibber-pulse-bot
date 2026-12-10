@@ -23,7 +23,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Bump patch version and push tag
+      - name: Tag unpublished image changes
         id: tag
         run: |
           tag=$(scripts/release-tag.sh "$GITHUB_SHA")

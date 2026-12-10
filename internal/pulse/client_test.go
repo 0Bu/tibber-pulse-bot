@@ -809,3 +809,36 @@ func TestFetchMetricsReportsBothFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchNodeValidatesSelectedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		payload   string
+		wantError bool
+	}{
+		{"unrelated malformed field", `[{"node_id":1,"available":"n/a"},{"available":false,"last_data_ms":3000,"node_id":2}]`, false},
+		{"unrelated malformed identity", `[{"node_id":"n/a"},{"node_id":2,"available":false,"last_data_ms":3000}]`, false},
+		{"invalid selected node", `[{"node_id":1,"available":true},{"available":"n/a","node_id":2}]`, true},
+		{"missing selected node", `[{"available":true},{"node_id":1,"available":"n/a"}]`, true},
+		{"single object without an ID", `{"available":false,"last_data_ms":3000}`, false},
+		{"invalid singleton without an ID", `{"available":"n/a"}`, true},
+		{"malformed JSON", `[{"node_id":2,"available":false},`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, tc.payload) }))
+			defer s.Close()
+			n, err := NewClient(s.URL, "test", 2).FetchNode(t.Context())
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("unexpected success: %+v", n)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkMeasurement(t, n.Available, false)
+			checkMeasurement(t, n.LastDataMS, 3000)
+		})
+	}
+}

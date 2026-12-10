@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare the whole push, including removed inputs. An error must stop the release.
+# Compare image inputs in two trees, including removals. Errors stop the release.
 set -euo pipefail
 
 before=$1
