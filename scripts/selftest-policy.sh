@@ -607,7 +607,7 @@ expect 0 "repository tree has no drift" scripts/check-drift.sh
 # A matching pin in the remaining files or a comment must not mask a changed image.
 drift_repo="$t/drift"
 mkdir -p "$drift_repo"
-cp -R chart cmd internal scripts .agents .github AGENTS.md README.md docker-compose.yml .env.example "$drift_repo/"
+cp -R chart cmd docs internal scripts .agents .github AGENTS.md README.md docker-compose.yml .env.example "$drift_repo/"
 expect 0 "pin fixture starts clean" "$drift_repo/scripts/check-drift.sh"
 sed -i.bak 's/^  repository: .*/  repository: example.org\/different-image/' "$drift_repo/chart/values.yaml"
 expect 1 "chart repository must match the pinned image" "$drift_repo/scripts/check-drift.sh"
