@@ -2,7 +2,7 @@ services:
   tibber-pulse-bot:
     # Published image, pinned by digest and kept current by Renovate
     # (docker-compose changes intentionally do NOT trigger a tag/build).
-    # To build from source instead, see "Run with Docker" in the README.
+    # For the source build command, see docs/REFERENCE.md#output--deployment-notes.
     image: ghcr.io/0bu/tibber-pulse-bot:1.0.57@sha256:0ffee8fc3f32219ef03cef8c103e4ee8eebf46e423ceaf11c1665dcbd21e0999
     restart: unless-stopped
     # Same hardening as the Helm chart (AGENTS.md > Container Security).
