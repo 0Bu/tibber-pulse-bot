@@ -21,9 +21,10 @@ Releases are **automated** — for the normal case you do not tag by hand (see
    can release its pending image changes.
 2. Changed image inputs get a **patch** tag (`X.Y.(Z+1)`, or `v0.1.0` for
    the first image). A later push with failing checks leaves the earlier green
-   SHA eligible. If `main` restores all the released image inputs, a delayed
-   run skips the reverted change. Runs already included in a newer release and
-   runs with unchanged inputs finish without a new tag. A history that diverges
+   SHA eligible. If a later commit on the first-parent history of `main` restores
+   all the released image inputs, the delayed run skips the reverted change
+   even after another push changes the image again. Runs already included in a
+   newer release and runs with unchanged inputs finish without a new tag. A history that diverges
    from the latest release stops the workflow. A retry reuses the release tag
    already pointing at that commit and checks its remote target before dispatch.
 3. It dispatches `docker.yml` at that tag. The build verifies the expected commit, runs govulncheck, builds

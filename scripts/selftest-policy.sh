@@ -520,10 +520,12 @@ fixture_commit "$release_repo" "revert unreleased change"
 git -C "$release_repo" push -q origin main
 expect 0 "reverted image inputs yield no dispatch" release_is HEAD ""
 expect 0 "late green run cannot publish a reverted change" release_is "$temporary" ""
-expect 1 "superseded commit did not consume the next tag" git -C "$release_repo" show-ref --verify --quiet refs/tags/v0.1.2
-echo 'const next = 9' >> "$release_repo/meter.go"
-fixture_commit "$release_repo" "competing tag push"
+echo 'package meter' > "$release_repo/bridge.go"
+fixture_commit "$release_repo" "unrelated image change after complete revert"
 candidate=$(git -C "$release_repo" rev-parse HEAD)
+git -C "$release_repo" push -q origin main
+expect 0 "an unrelated later change cannot revive the reverted release" release_is "$temporary" ""
+expect 1 "superseded commit did not consume the next tag" git -C "$release_repo" show-ref --verify --quiet refs/tags/v0.1.2
 echo more >> "$release_repo/README.md"
 fixture_commit "$release_repo" "later documentation push"
 git -C "$release_repo" push -q origin main
@@ -533,6 +535,7 @@ expect 0 "conflict preserves remote release tag" test "$(git --git-dir="$t/relea
 expect 1 "rejected push leaves no local candidate tag" git -C "$release_repo" show-ref --verify --quiet refs/tags/v0.1.2
 git --git-dir="$t/release-origin" update-ref -d refs/tags/v0.1.2 "$newer"
 expect 0 "later docs allow release of the original checked image" release_is "$candidate" v0.1.2
+expect 0 "the unrelated change receives its own tag after the revert" test "$(git --git-dir="$t/release-origin" rev-parse refs/tags/v0.1.2)" = "$candidate"
 expect 0 "later docs do not release that image twice" release_is HEAD ""
 replace_in_file 's/reading = 42/reading = 2/' "$release_repo/meter.go"
 replace_in_file 's/reading != 42/reading != 2/' "$release_repo/meter_test.go"
@@ -543,6 +546,18 @@ fixture_commit "$release_repo" "later code breaks the test"
 git -C "$release_repo" push -q origin main
 expect 0 "a later failing push leaves the prior green code releasable" release_is "$green" v0.1.3
 expect 0 "the new tag selects the green SHA" test "$(git --git-dir="$t/release-origin" rev-parse refs/tags/v0.1.3)" = "$green"
+replace_in_file 's/reading != 2/reading != 3/' "$release_repo/meter_test.go"
+fixture_commit "$release_repo" "fix the failing expectation"
+tested=$(git -C "$release_repo" rev-parse HEAD)
+git -C "$release_repo" checkout -qb topic
+git -C "$release_repo" checkout "$green" -- meter.go
+fixture_commit "$release_repo" "restore release inputs only on topic branch"
+replace_in_file 's/reading = 2/reading = 4/' "$release_repo/meter.go"
+fixture_commit "$release_repo" "change topic branch before merge"
+git -C "$release_repo" checkout -q main
+git -C "$release_repo" merge -q --no-ff -m "merge topic with different final inputs" topic
+git -C "$release_repo" push -q origin main
+expect 0 "a side branch revert never present on main leaves its green candidate eligible" release_is "$tested" v0.1.4
 git -C "$release_repo" checkout -qb unmerged
 echo 'const local = 8' >> "$release_repo/meter.go"
 fixture_commit "$release_repo" "unmerged image change"
