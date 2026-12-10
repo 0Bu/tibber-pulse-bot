@@ -361,6 +361,48 @@ func TestValidateConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("MQTT publish prefixes", func(t *testing.T) {
+		for _, tc := range []struct {
+			state, discovery string
+			wantErrorFlag    string
+		}{
+			{"site/+/meter", "homeassistant", "--mqtt-topic"},
+			{"sensor#1", "homeassistant", "--mqtt-topic"},
+			{"meters", "homeassistant/#", "--ha-discovery-prefix"},
+			{"meters", "home+assistant", "--ha-discovery-prefix"},
+			{"meters", "/", "--ha-discovery-prefix"},
+			{"meters", "///", "--ha-discovery-prefix"},
+			{"/", "homeassistant/", ""},
+			{"///", "/building//homeassistant///", ""},
+			{"/Caf\u00e9 2: north//meter /", "/Home: \u96fb\u529b/ ", ""},
+		} {
+			c := valid
+			c.haDiscovery = true
+			c.mqttTopic, c.haDiscoveryPrefix = tc.state, tc.discovery
+			err := validateConfig(c)
+			if tc.wantErrorFlag == "" {
+				if err != nil {
+					t.Errorf("state %q, discovery %q: %v", tc.state, tc.discovery, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErrorFlag) {
+				t.Errorf("state %q, discovery %q: want error for %s, got %v", tc.state, tc.discovery, tc.wantErrorFlag, err)
+			}
+		}
+	})
+
+	t.Run("unused MQTT prefixes", func(t *testing.T) {
+		c := valid
+		c.haDiscoveryPrefix = "#"
+		if err := validateConfig(c); err != nil {
+			t.Errorf("discovery is disabled: %v", err)
+		}
+		c.mqttHost = ""
+		c.mqttTopic = "+"
+		if err := validateConfig(c); err != nil {
+			t.Errorf("stdout output: %v", err)
+		}
+	})
+
 	t.Run("empty mqttClientID when mqttHost is set fails", func(t *testing.T) {
 		c := valid
 		c.mqttClientID = ""

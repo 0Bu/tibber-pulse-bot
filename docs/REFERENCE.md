@@ -18,12 +18,12 @@
 | `--reconnect-delay` | `100ms` | Delay before reconnecting after WS drop |
 | `--mqtt-host` | (empty → stdout) | MQTT broker host |
 | `--mqtt-port` | `1883` | MQTT broker port |
-| `--mqtt-topic` | `tibber/pulse` | MQTT topic prefix |
+| `--mqtt-topic` | `tibber/pulse` | MQTT publication prefix. Use `/` for `/readings`, `/diagnostics` and `/status`. Wildcards (`+`, `#`) are invalid. |
 | `--mqtt-client-id` | `tibber-pulse-bot` | MQTT client ID |
 | `--quiet` | `false` | Suppress per-update stdout line when `--mqtt-host` is set |
 | `-v` | `false` | Log every WS reconnect |
 | `--ha-discovery` | `false` | Publish Home Assistant MQTT Discovery configs |
-| `--ha-discovery-prefix` | `homeassistant` | HA discovery topic prefix |
+| `--ha-discovery-prefix` | `homeassistant` | HA discovery topic prefix. When discovery is enabled, the prefix must remain nonempty after trailing slashes are removed and cannot contain `+` or `#`. |
 | `--metrics-interval` | `60s` | Bridge diagnostics poll interval (`0` disables) |
 | `--expire-after` | `0` (auto) | HA `expire_after` seconds for readings (`0`: 30 s push / `max(30, 3×--interval)` poll and fallback; `>0`: seconds; `<0`: disabled); diagnostics use `max(3×--metrics-interval, readings)` |
 | `--version` | `false` | Print version and exit |
