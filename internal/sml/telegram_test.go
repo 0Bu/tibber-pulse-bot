@@ -131,7 +131,7 @@ func TestStructuredTimePreservesScalarReadings(t *testing.T) {
 		t.Fatalf("mixed list: %v, error %v", rows, err)
 	}
 	invalidChoice := bytes.Clone(structured)
-	invalidChoice[1] = 0x52 // a CHOICE tag must be unsigned
+	invalidChoice[1] = 0x52                             // a CHOICE tag must be unsigned
 	truncatedValue := []byte{0x72, 0x62, 1, 0x8f, 0x0f} // declares 255 octets
 	badCRC := bytes.Clone(frame)
 	badCRC[len(badCRC)-8-int(badCRC[len(badCRC)-3])-2] ^= 1
