@@ -194,6 +194,7 @@ type MQTTSink struct {
 	awaitingAlias       bool
 	awaitingAliasLogged bool
 	replayMu            sync.Mutex
+	replayGeneration    uint64
 	retained            map[string]retainedEntity
 	pending             map[string]retainedEntity
 	history             map[string]retainedEntity

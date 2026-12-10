@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"maps"
 	"net/url"
 	"strings"
 	"time"
@@ -38,20 +37,31 @@ func (m *MQTTSink) prepareDiscovery(ctx context.Context) error {
 	filter := m.discoveryPrefix + "/+/+/config"
 	timeout, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
+	m.replayMu.Lock()
+	m.replayGeneration++
+	generation := m.replayGeneration
+	m.retained = nil
+	m.replayMu.Unlock()
+	observed := make(map[string]bool)
 	token := m.client.Subscribe(filter, 1, func(_ mqtt.Client, msg mqtt.Message) {
-		if !msg.Retained() {
-			return
-		}
-		entity, ok := m.retainedOwner(msg.Topic(), msg.Payload())
-		if !ok {
-			return
-		}
 		m.replayMu.Lock()
 		defer m.replayMu.Unlock()
+		topic := msg.Topic()
+		if generation != m.replayGeneration || (!msg.Retained() && !observed[topic]) {
+			return
+		}
+		entity, ok := m.retainedOwner(topic, msg.Payload())
+		if !ok && !observed[topic] {
+			return
+		}
+		// Brokers deliver a live retained update (including removal) with
+		// RETAIN clear. Track further changes at an observed topic even if
+		// the operator temporarily removed or replaced its config.
+		observed[topic] = true
 		if m.retained == nil {
 			m.retained = make(map[string]retainedEntity)
 		}
-		m.retained[msg.Topic()] = entity
+		m.retained[topic] = entity
 	})
 	select {
 	case <-timeout.Done():
@@ -61,6 +71,10 @@ func (m *MQTTSink) prepareDiscovery(ctx context.Context) error {
 	if err := token.Error(); err != nil {
 		return fmt.Errorf("mqtt: subscribe %s: %w", filter, err)
 	}
+	// A new clean session replays the broker's current snapshot. Topics
+	// removed while disconnected will never send a tombstone on reconnect.
+	m.history, m.pending = nil, nil
+	m.replayChecked = false
 	m.replayDenied = false
 	if st, ok := token.(*mqtt.SubscribeToken); ok && st.Result()[filter] >= 0x80 {
 		m.replayDenied = true
@@ -127,16 +141,17 @@ func (m *MQTTSink) collectRetained() {
 	// The MQTT callback must stay free to receive messages while this
 	// goroutine waits for broker acknowledgements.
 	m.replayMu.Lock()
-	if len(m.retained) > 0 {
+	for topic, entity := range m.retained {
+		if entity.serial == "" {
+			delete(m.history, topic)
+			delete(m.pending, topic)
+			continue
+		}
 		if m.history == nil {
 			m.history = make(map[string]retainedEntity)
+			m.pending = make(map[string]retainedEntity)
 		}
-		maps.Copy(m.history, m.retained)
-	}
-	if m.pending == nil {
-		m.pending = m.retained
-	} else {
-		maps.Copy(m.pending, m.retained)
+		m.history[topic], m.pending[topic] = entity, entity
 	}
 	m.retained = nil
 	m.replayMu.Unlock()
