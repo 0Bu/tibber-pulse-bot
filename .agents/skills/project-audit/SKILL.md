@@ -46,18 +46,18 @@ operator-facing flag as a value (e.g. `--expire-after` ↔
 
 ## 2. Image version + digest sync
 
-Renovate bumps these together after a release; a mismatch means a partial or
-failed Renovate PR. All four must reference the **same** `X.Y.Z@sha256:<digest>`:
+Renovate updates the image pins in `README.md`, `AGENTS.md`, `docker-compose.yml`
+and `chart/values.yaml` together. Check that all four specify the same registry,
+repository, version and digest.
 
 ```bash
-grep -rn 'ghcr.io/0bu/tibber-pulse-bot:[0-9]' README.md docker-compose.yml
-grep -n 'tag:' chart/values.yaml
-grep -n 'appVersion:' chart/Chart.yaml
+grep -nF 'ghcr.io/0bu/tibber-pulse-bot:' README.md AGENTS.md docker-compose.yml
+grep -nE '^image:|^  (repository|tag):' chart/values.yaml
+grep -nE '^(appVersion|version):' chart/Chart.yaml
 ```
 
-`values.yaml` `image.tag`, `Chart.yaml` `appVersion`, `docker-compose.yml`
-image, and the README pinned image should all match. (`Chart.yaml` `version`
-is the chart's own semver and is expected to differ.)
+In `chart/Chart.yaml`, `appVersion` must match the image's plain `X.Y.Z`.
+`version` is the Helm chart's own version.
 
 ## 3. Module path / GitHub handle consistency
 
@@ -126,7 +126,7 @@ and `AGENTS.md` list the same set, and that no doc still claims "exactly two" to
 
 ```bash
 grep -nE 'availabilityTopic|SetWill|"/readings"|"/diagnostics"|"/status"' internal/output/output.go
-grep -nE 'topic-prefix>/|<prefix>/|exactly two' README.md docs/ AGENTS.md
+grep -rnE 'topic-prefix>/|<prefix>/|exactly two' README.md docs/ AGENTS.md
 ```
 
 ## 9. Bridge endpoint names
@@ -144,11 +144,11 @@ A lone `/data.json` or `/metrics.json` without the modern counterpart → drift.
 
 ## 10. README & docs/REFERENCE.md behavioural claims vs code
 
-Spot-check that headline claims still hold: default acquisition mode (`push`)
-and its automatic fall-back to poll (on `/ws` 404, or missing usable WS telegrams while HTTP
-supplies decodable readings),
-the `--mqtt-host` present/absent stdout behaviour, and the "no `:latest`,
-single `:X.Y.Z` tag" release claim vs `.github/workflows/docker.yml`. Also
+Check that `docs/REFERENCE.md` describes push as the default and polling as the
+fallback when `/ws` returns 404 or delivers no usable telegrams while HTTP
+supplies decodable readings. Verify the stdout behaviour with and without
+`--mqtt-host` against `cmd/tibber-pulse-bot/main.go`. Check the release tag
+scheme in `AGENTS.md` against `.github/workflows/docker.yml`. Also
 confirm no doc pins a toolchain / base-image version that Renovate bumps
 elsewhere (e.g. a `golang:1.NN-alpine` tag outside the Dockerfile).
 
