@@ -21,26 +21,44 @@ type Metrics struct {
 
 // Firmware uses both prefixed and unprefixed names for the node measurements.
 type wireMetrics struct {
-	Metrics
-	NodeID  *int     `json:"node_id"`
-	Voltage *float64 `json:"battery_voltage"`
-	Temp    *float64 `json:"temperature"`
-	RSSI    *float64 `json:"avg_rssi"`
+	NodeID       *int            `json:"node_id"`
+	Voltage      json.RawMessage `json:"battery_voltage"`
+	Temp         json.RawMessage `json:"temperature"`
+	RSSI         json.RawMessage `json:"avg_rssi"`
+	NodeVoltage  json.RawMessage `json:"node_battery_voltage"`
+	NodeTemp     json.RawMessage `json:"node_temperature"`
+	NodeRSSI     json.RawMessage `json:"node_avg_rssi"`
+	CorruptCount json.RawMessage `json:"meter_corrupt_reading_count_recv"`
 }
 
 type metricsEnvelope struct {
 	wireMetrics
-	NodeStatus *wireMetrics `json:"node_status"`
-	Node       *wireMetrics `json:"node"`
-	IR         *struct {
-		InvalidMeterReadingsCount *int `json:"invalid_meter_readings_count"`
-	} `json:"ir"`
-	Hub            *counterSection `json:"hub"`
-	HubAttachments *counterSection `json:"hub_attachments"`
+	NodeStatus     *wireMetrics    `json:"node_status"`
+	Node           *wireMetrics    `json:"node"`
+	IR             json.RawMessage `json:"ir"`
+	Hub            json.RawMessage `json:"hub"`
+	HubAttachments json.RawMessage `json:"hub_attachments"`
 }
 
 type counterSection struct {
-	Count *int `json:"meter_corrupt_reading_count_recv"`
+	Invalid  json.RawMessage `json:"invalid_meter_readings_count"`
+	Received json.RawMessage `json:"meter_corrupt_reading_count_recv"`
+}
+
+func (env metricsEnvelope) corruptReadings(firstErr *error, nodeCount json.RawMessage) *int {
+	var counterErr error
+	var empty counterSection
+	ir := cmp.Or(readDiagnostic[counterSection](&counterErr, "ir", env.IR), &empty)
+	hub := cmp.Or(readDiagnostic[counterSection](&counterErr, "hub", env.Hub), &empty)
+	attachments := cmp.Or(readDiagnostic[counterSection](&counterErr, "hub_attachments", env.HubAttachments), &empty)
+
+	// A cumulative counter from any supported source is sufficient. A hub's
+	// interval delta cannot supply this value to Home Assistant.
+	count := readDiagnostic[int](&counterErr, "corrupt_readings", ir.Invalid, hub.Received, attachments.Received, nodeCount)
+	if count == nil && *firstErr == nil {
+		*firstErr = counterErr
+	}
+	return count
 }
 
 func parseMetrics(body []byte, nodeID int) (Metrics, error) {
@@ -56,17 +74,15 @@ func parseMetrics(body []byte, nodeID int) (Metrics, error) {
 		}
 	}
 	node := cmp.Or(env.Node, env.NodeStatus, &env.wireMetrics)
+	var fieldErr error
 	m := Metrics{
-		BatteryVoltage:        cmp.Or(node.Voltage, node.BatteryVoltage),
-		Temperature:           cmp.Or(node.Temp, node.Temperature),
-		AvgRSSI:               cmp.Or(node.RSSI, node.AvgRSSI),
-		MeterCorruptCountRecv: node.MeterCorruptCountRecv,
+		BatteryVoltage:        readDiagnostic[float64](&fieldErr, "battery_voltage", node.Voltage, node.NodeVoltage),
+		Temperature:           readDiagnostic[float64](&fieldErr, "temperature", node.Temp, node.NodeTemp),
+		AvgRSSI:               readDiagnostic[float64](&fieldErr, "avg_rssi", node.RSSI, node.NodeRSSI),
+		MeterCorruptCountRecv: env.corruptReadings(&fieldErr, node.CorruptCount),
 	}
-	// HA exposes a cumulative count. A hub's interval delta cannot supply it.
-	if env.IR != nil && env.IR.InvalidMeterReadingsCount != nil {
-		m.MeterCorruptCountRecv = env.IR.InvalidMeterReadingsCount
-	} else if c := cmp.Or(env.Hub, env.HubAttachments); c != nil && c.Count != nil {
-		m.MeterCorruptCountRecv = c.Count
+	if fieldErr != nil {
+		return m, fieldErr
 	}
 	if m == (Metrics{}) {
 		return Metrics{}, errors.New("metrics response contains no supported measurements")
@@ -75,7 +91,8 @@ func parseMetrics(body []byte, nodeID int) (Metrics, error) {
 }
 
 // FetchMetrics polls /node_metrics.json?node_id=N (modern) or /metrics.json?node_id=N (legacy).
-// Returns a flattened struct. Fields not present in either section are nil.
+// If neither route provides a clean response, its error accompanies any valid
+// measurements recovered from the preferred route.
 func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 	candidates := [2]string{"/node_metrics.json", "/metrics.json"}
 	c.mu.Lock()
@@ -85,6 +102,7 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 	c.mu.Unlock()
 
 	var routeErrors []error
+	var partial Metrics
 	for _, ep := range candidates {
 		url := fmt.Sprintf("http://%s%s?node_id=%d", c.host, ep, c.nodeID)
 		body, err := c.get(ctx, url)
@@ -96,11 +114,14 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 			if errors.Is(err, ErrNotFound) || errors.Is(err, errInvalidResponseBody) {
 				continue
 			}
-			return Metrics{}, errors.Join(routeErrors...)
+			return partial, errors.Join(routeErrors...)
 		}
 
 		m, err := parseMetrics(body, c.nodeID)
 		if err != nil {
+			if partial == (Metrics{}) {
+				partial = m
+			}
 			routeErrors = append(routeErrors, fmt.Errorf("%s: %w", ep, err))
 			continue
 		}
@@ -111,5 +132,5 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 
 		return m, nil
 	}
-	return Metrics{}, errors.Join(routeErrors...)
+	return partial, errors.Join(routeErrors...)
 }

@@ -681,17 +681,23 @@ func TestPollUsesProbeBatchWithoutRefetch(t *testing.T) {
 func TestPartialDiagnostics(t *testing.T) {
 	origOutput := log.Writer()
 	defer log.SetOutput(origOutput)
+	const missingMetrics = "V=n/a T=n/a meterRSSI=n/a "
 	for _, tc := range []struct {
-		name, node, status, want string
+		name, metrics, node, status, want string
 	}{
-		{"both remaining sources", `{"available":false,"last_data_ms":0}`, `{"wifi_status":{"rssi":0}}`, "wifiRSSI=0dBm corrupt=n/a available=no lastData=0s"},
-		{"node only", `{"available":true}`, "", "wifiRSSI=n/a corrupt=n/a available=yes lastData=n/a"},
-		{"status only", "", `{"wifi_status":{"rssi":-53}}`, "wifiRSSI=-53dBm corrupt=n/a available=n/a lastData=n/a"},
-		{"no observed fields", `{}`, `{}`, ""},
+		{"both remaining sources", "", `{"available":false,"last_data_ms":0}`, `{"wifi_status":{"rssi":0}}`, missingMetrics + "wifiRSSI=0dBm corrupt=n/a available=no lastData=0s"},
+		{"node only", "", `{"available":true}`, "", missingMetrics + "wifiRSSI=n/a corrupt=n/a available=yes lastData=n/a"},
+		{"status only", "", "", `{"wifi_status":{"rssi":-53}}`, missingMetrics + "wifiRSSI=-53dBm corrupt=n/a available=n/a lastData=n/a"},
+		{"no observed fields", "", `{}`, `{}`, ""},
+		{"partial metrics alone", `{"node":{"node_id":1,"temperature":"n/a","battery_voltage":2.95,"avg_rssi":-71},"ir":{"invalid_meter_readings_count":0}}`, "", "", "V=2.950V T=n/a meterRSSI=-71dBm wifiRSSI=n/a corrupt=0 available=n/a lastData=n/a"},
+		{"partial node from array", "", `[{"node_id":1,"available":false,"last_data_ms":"n/a"}]`, "", missingMetrics + "wifiRSSI=n/a corrupt=n/a available=no lastData=n/a"},
+		{"partial legacy singleton", "", `{"available":"n/a","last_data_ms":0,"eui":3}`, "", missingMetrics + "wifiRSSI=n/a corrupt=n/a available=n/a lastData=0s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
+				case r.URL.Path == "/node_metrics.json" && tc.metrics != "":
+					_, _ = w.Write([]byte(tc.metrics))
 				case r.URL.Path == "/nodes.json" && tc.node != "":
 					_, _ = w.Write([]byte(tc.node))
 				case r.URL.Path == "/status.json" && tc.status != "":
@@ -708,7 +714,7 @@ func TestPartialDiagnostics(t *testing.T) {
 				if strings.Contains(buf.String(), "bridge: V=") {
 					t.Fatalf("published an empty update: %s", buf.String())
 				}
-			} else if !strings.Contains(buf.String(), "bridge: V=n/a T=n/a meterRSSI=n/a "+tc.want) {
+			} else if !strings.Contains(buf.String(), "bridge: "+tc.want) {
 				t.Fatalf("unexpected diagnostics: %s", buf.String())
 			}
 		})
