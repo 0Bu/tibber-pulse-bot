@@ -36,8 +36,8 @@ bash .agents/skills/live-test/scripts/run_live_test.sh
 2. **Bridge Diagnostics & Nodes**:
    - Requires WiFi RSSI from `/status.json`, boolean availability for the selected node from `/nodes.json`, and at least one numeric meter diagnostic from `/node_metrics.json` (legacy fallback `/metrics.json`). Supported diagnostics are battery voltage, temperature, link RSSI and the cumulative corrupt-reading count. A valid alias or measurement remains usable when another optional field is malformed. An explicitly returned node ID must match the requested node.
 3. **SML Binary Parsing**:
-   - Fetches binary SML telegram from `/node_data.json?node_id=1` (legacy fallback `/data.json`).
-   - Pipes into `cmd/sml-inspect` and requires a decoded meter serial, server ID or device ID.
+   - Captures binary SML for the selected node through the bot's HTTP poll client. It starts with `/node_data.json` and tries `/data.json` after a 404 or an unusable HTTP 200 body. A 401 or 403 stops the test. Transient failures are retried up to five times in total.
+   - Runs `cmd/sml-inspect` on the exact bytes accepted by the poll client and requires a decoded meter serial, server ID or device ID.
 4. **WebSocket Push Mode (`/ws`)**:
    - Runs `tibber-pulse-bot` live in push mode (`--ws-idle-timeout 5s --interval 3s --reconnect-delay 100ms`) for 12s.
    - Verifies decoded telegrams and reports whether the stdout process published via WebSocket or switched to polling. Set `LIVE_TEST_REQUIRE_PUSH=1` to require a confirmed WebSocket publication and reject a switch to polling in each bot process.
