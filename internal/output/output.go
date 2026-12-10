@@ -191,7 +191,7 @@ type MQTTSink struct {
 	onlinePending          bool
 	meterIDs
 	identityUncertain   bool
-	retiredSerial       string // last physical meter superseded in this process
+	retiredGuard        string // source-qualified identity last superseded in this process
 	discoverySerial     string // identity owning readingsDiscovered and diagnosticsDiscovered
 	initialReplayWait   time.Duration
 	replayChecked       bool
@@ -200,6 +200,8 @@ type MQTTSink struct {
 	awaitingAliasLogged bool
 	replayMu            sync.Mutex
 	replayGeneration    uint64
+	retractedAnchors    map[string]retainedEntity // protected by replayMu
+	retractedFor        string                    // active meter for this cleanup
 	retained            map[string]retainedEntity
 	pending             map[string]retainedEntity
 	history             map[string]retainedEntity
@@ -406,10 +408,12 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 	}
 	if serial == "" {
 		switch {
-		case current.complete() && changes && m.rawIdentity():
-			// A full raw pair has its own source-qualified registry identity,
-			// even when a replacement shares one field with its predecessor.
-			serial = server
+		case m.rawIdentity() && (replacement || current.complete() && changes):
+			// Raw keys include the ID type. A confirmed replacement may use its
+			// predecessor's device ID as its server ID (or vice versa).
+			serial = cmp.Or(server, device)
+			m.retiredGuard = m.device.Identifier()
+			m.meterIDs = meterIDs{}
 			m.device.Manufacturer = ""
 		case replacement:
 			serial = current.besides(m.device.MeterSerial)
@@ -434,7 +438,7 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 		// An authoritative serial can upgrade a fallback identifier for this
 		// same meter. A confirmed replacement must shed its predecessor's aliases.
 		if !matches || changes {
-			m.retiredSerial = m.device.MeterSerial
+			m.retiredGuard = m.device.Identifier()
 			m.meterIDs = meterIDs{}
 		}
 		m.device.MeterSerial = serial
@@ -460,21 +464,38 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
 	if err := m.prepareDiscovery(ctx); err != nil {
 		return err
 	}
-	if err := m.recoverDiscoveryIdentity(ctx); err != nil {
-		return err
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := m.recoverDiscoveryIdentity(ctx); err != nil {
+			return err
+		}
+		if m.identityUncertain || m.awaitingAlias {
+			return nil
+		}
+		if err := m.reconcileMeter(ctx); err != errRetainedChanged {
+			return err
+		}
 	}
-	if m.identityUncertain || m.awaitingAlias {
-		return nil
+}
+
+func (m *MQTTSink) reconcileMeter(ctx context.Context) error {
+	if m.retractedFor != m.device.Identifier() {
+		m.replayMu.Lock()
+		m.retractedAnchors = nil
+		m.replayMu.Unlock()
+		m.retractedFor = m.device.Identifier()
 	}
 	if m.discoverySerial != m.device.Identifier() {
 		for name, entity := range m.entityTopics {
 			if name == "power_total" && entity.historic {
 				continue
 			}
-			if entity.historic && !m.ownsLegacy(m.history[entity.topic]) {
+			if entity.historic && !m.ownsTrackedLegacy(m.history[entity.topic]) {
 				continue
 			}
-			if err := m.publish(ctx, entity.topic, true, ""); err != nil {
+			if err := m.retractConfig(ctx, entity.topic, m.history[entity.topic]); err != nil {
 				return err
 			}
 			delete(m.entityTopics, name)
@@ -487,8 +508,8 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
 			if err := m.retractPending(ctx, false); err != nil {
 				return err
 			}
-			if m.ownsLegacy(m.history[anchor.topic]) {
-				if err := m.publish(ctx, anchor.topic, true, ""); err != nil {
+			if m.ownsTrackedLegacy(m.history[anchor.topic]) {
+				if err := m.retractConfig(ctx, anchor.topic, m.history[anchor.topic]); err != nil {
 					return err
 				}
 				delete(m.pending, anchor.topic)
