@@ -169,6 +169,11 @@ func (t *TeeSink) Close() {
 
 // --- MQTT sink -----------------------------------------------------------
 
+type announcedTopic struct {
+	topic    string
+	historic bool
+}
+
 type MQTTSink struct {
 	client mqtt.Client
 	prefix string
@@ -180,11 +185,11 @@ type MQTTSink struct {
 	mu                     sync.Mutex
 	readingsDiscovered     map[string]bool
 	diagnosticsDiscovered  map[string]bool
+	entityTopics           map[string]announcedTopic
 	subscribed             bool
 	closed                 bool
 	onlinePending          bool
 	meterIDs
-	wireIDs             meterIDs // observed on the wire, excluding aliases restored from the broker
 	identityUncertain   bool
 	retiredSerial       string // last physical meter superseded in this process
 	discoverySerial     string // identity owning readingsDiscovered and diagnosticsDiscovered
@@ -306,11 +311,11 @@ func (m *MQTTSink) Publish(ctx context.Context, readings []sml.Reading) error {
 		return err
 	}
 	if m.discoveryPrefix != "" {
-		if err := m.reconcileDiscovery(ctx, state); err != nil {
+		if err := m.reconcileDiscovery(ctx); err != nil {
 			return err
 		}
 		if !m.identityUncertain && !m.awaitingAlias && m.device.MeterSerial != "" {
-			state["meter_serial"] = m.device.MeterSerial
+			state["meter_serial"] = m.device.Identifier()
 			if err := m.announceValues(ctx, state, discovery.Sensors, m.readingsDiscovered, "/readings", m.readingsExpireAfter); err != nil {
 				return err
 			}
@@ -394,13 +399,18 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 	if serial == "" && m.awaitingAlias && !matches && !changes {
 		// Reconsider this telegram on its own. It may now match a retained
 		// owner, but two single IDs in separate telegrams cannot prove a pair.
-		m.meterIDs, m.wireIDs = meterIDs{}, meterIDs{}
+		m.meterIDs = meterIDs{}
 		serial = cmp.Or(server, device)
 		m.device.MeterSerial = serial
 		m.device.Manufacturer = ""
 	}
 	if serial == "" {
 		switch {
+		case current.complete() && changes && m.rawIdentity():
+			// A full raw pair has its own source-qualified registry identity,
+			// even when a replacement shares one field with its predecessor.
+			serial = server
+			m.device.Manufacturer = ""
 		case replacement:
 			serial = current.besides(m.device.MeterSerial)
 			if serial == "" {
@@ -412,12 +422,6 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 		case matches && !changes:
 			serial = m.device.MeterSerial
 		default:
-			wireMatch, wireConflict := current.compare(m.wireIDs)
-			if wireMatch && !wireConflict && server != "" && device != "" {
-				// The conflicting field was inferred solely from broker history.
-				// Let the full wire observation distinguish overlapping histories.
-				m.wireIDs = current
-			}
 			// A new kind of ID alone could be an alias or a replacement.
 			// Likewise, two known ID types can give conflicting evidence.
 			// Keep raw data flowing without assigning it to the old meter.
@@ -431,18 +435,17 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 		// same meter. A confirmed replacement must shed its predecessor's aliases.
 		if !matches || changes {
 			m.retiredSerial = m.device.MeterSerial
-			m.meterIDs, m.wireIDs = meterIDs{}, meterIDs{}
+			m.meterIDs = meterIDs{}
 		}
 		m.device.MeterSerial = serial
 		m.device.Manufacturer = ""
 	}
 	if server != "" {
-		m.serverID, m.wireIDs.serverID = server, server
+		m.serverID = server
 	}
 	if device != "" {
-		m.deviceID, m.wireIDs.deviceID = device, device
+		m.deviceID = device
 	}
-	m.updateMeterIDLink()
 	if name, ok := state["manufacturer"].(string); ok && isCleanManufacturer(name) && name != m.device.Manufacturer {
 		m.device.Manufacturer = name
 		m.markForReannounce()
@@ -453,58 +456,35 @@ func (m *MQTTSink) rawIdentity() bool {
 	return m.device.MeterSerial != "" && (m.device.MeterSerial == m.serverID || m.device.MeterSerial == m.deviceID)
 }
 
-// Keep the type even for a single ID. Encoding both raw values in one HA
-// identifier avoids joining meters solely because one of their aliases matches.
-const meterIDPrefix = "tibber-pulse-ids:"
-
-func (m *MQTTSink) updateMeterIDLink() {
-	var pair string
-	if m.rawIdentity() && (m.serverID != "" || m.deviceID != "") {
-		pair = meterIDPrefix + m.serverID + ":" + m.deviceID
-	}
-	if pair != m.device.MeterIDLink {
-		m.device.MeterIDLink = pair
-		m.markForReannounce()
-	}
-}
-
-func (m *MQTTSink) reconcileDiscovery(ctx context.Context, state map[string]any) error {
+func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
 	if err := m.prepareDiscovery(ctx); err != nil {
 		return err
 	}
-	if err := m.recoverDiscoveryIdentity(ctx, state); err != nil {
+	if err := m.recoverDiscoveryIdentity(ctx); err != nil {
 		return err
 	}
 	if m.identityUncertain || m.awaitingAlias {
 		return nil
 	}
-	if m.discoverySerial != m.device.MeterSerial {
-		if m.historyEvidence()[m.discoverySerial].corroborated() {
-			// Both keys have broker history. Keep its registry entry; only
-			// the selected canonical key receives this meter's state.
-			clear(m.readingsDiscovered)
-			clear(m.diagnosticsDiscovered)
-		}
-		old := discovery.Device{MeterSerial: m.discoverySerial}
-		for name := range m.readingsDiscovered {
-			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Sensors[name], old)
-			if err := m.publish(ctx, topic, true, ""); err != nil {
+	if m.discoverySerial != m.device.Identifier() {
+		var retracted []string
+		for _, entity := range m.entityTopics {
+			if entity.historic && !m.ownsLegacy(m.history[entity.topic]) {
+				continue
+			}
+			if err := m.publish(ctx, entity.topic, true, ""); err != nil {
 				return err
 			}
-			delete(m.readingsDiscovered, name)
+			retracted = append(retracted, entity.topic)
+		}
+		for _, topic := range retracted {
 			delete(m.pending, topic)
 			delete(m.history, topic)
 		}
-		for name := range m.diagnosticsDiscovered {
-			topic := discovery.ConfigTopic(m.discoveryPrefix, name, discovery.Diagnostics[name], old)
-			if err := m.publish(ctx, topic, true, ""); err != nil {
-				return err
-			}
-			delete(m.diagnosticsDiscovered, name)
-			delete(m.pending, topic)
-			delete(m.history, topic)
-		}
-		m.discoverySerial = m.device.MeterSerial
+		clear(m.entityTopics)
+		clear(m.readingsDiscovered)
+		clear(m.diagnosticsDiscovered)
+		m.discoverySerial = m.device.Identifier()
 	}
 	return m.clearStaleConfigs(ctx)
 }
@@ -559,14 +539,14 @@ func (m *MQTTSink) PublishBridgeUpdate(ctx context.Context, u BridgeUpdate) erro
 		m.legacyEUI = u.Node.EUI
 	}
 	if m.discoveryPrefix != "" {
-		if err := m.reconcileDiscovery(ctx, nil); err != nil {
+		if err := m.reconcileDiscovery(ctx); err != nil {
 			return err
 		}
 		if !m.identityUncertain && !m.awaitingAlias && m.device.MeterSerial != "" {
 			if err := m.announceDiagnostics(ctx); err != nil {
 				return err
 			}
-			values["meter_serial"] = m.device.MeterSerial
+			values["meter_serial"] = m.device.Identifier()
 		}
 	}
 	return m.publishState(ctx, "/diagnostics", values)
@@ -608,18 +588,36 @@ func (m *MQTTSink) announceDiagnostics(ctx context.Context) error {
 func (m *MQTTSink) announceValues(ctx context.Context, values map[string]any, specs map[string]discovery.SensorSpec, announced map[string]bool, suffix string, expiry int) error {
 	for name := range values {
 		spec, ok := specs[name]
-		if !ok || announced[name] {
+		if !ok {
 			continue
 		}
+		dev := m.entityDevice(name, spec)
+		topic := discovery.ConfigTopic(m.discoveryPrefix, name, spec, dev)
+		previous := m.entityTopics[name]
+		if announced[name] && previous.topic == topic {
+			continue
+		}
+		if previous.topic != "" && previous.topic != topic && !previous.historic {
+			// A delayed legacy anchor can restore an existing HA entity after
+			// we provisionally announced this scoped sensor.
+			if err := m.publish(ctx, previous.topic, true, ""); err != nil {
+				return err
+			}
+			delete(m.pending, previous.topic)
+			delete(m.history, previous.topic)
+		}
 		opts := discovery.EntityOptions{AvailabilityTopic: m.availabilityTopic, ExpireAfter: expiry}
-		topic := discovery.ConfigTopic(m.discoveryPrefix, name, spec, m.device)
-		payload, err := discovery.MarshalConfig(discovery.BuildConfig(name, spec, m.device, m.prefix+suffix, opts))
+		payload, err := discovery.MarshalConfig(discovery.BuildConfig(name, spec, dev, m.prefix+suffix, opts))
 		if err != nil {
 			return fmt.Errorf("mqtt: encode discovery %s: %w", name, err)
 		}
 		if err = m.publish(ctx, topic, true, payload); err != nil {
 			return err
 		}
+		if m.entityTopics == nil {
+			m.entityTopics = make(map[string]announcedTopic)
+		}
+		m.entityTopics[name] = announcedTopic{topic: topic, historic: dev.EntitySerial != ""}
 		announced[name] = true
 	}
 	return nil

@@ -1,6 +1,9 @@
 package discovery
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSanitize(t *testing.T) {
 	tests := []struct {
@@ -114,5 +117,40 @@ func TestBuildConfigWithOptions(t *testing.T) {
 	}
 	if cfg["expire_after"] != 45 {
 		t.Errorf("expire_after = %v", cfg["expire_after"])
+	}
+}
+
+func TestRawRegistryIdentity(t *testing.T) {
+	server, device := strings.Repeat("ab", 17), strings.Repeat("cd", 30)
+	source := strings.Repeat("meters/house/", 50)
+	id := RawIdentifier(source, server, device)
+	s, d, ok := ParseRawIdentifier(id, source)
+	if !ok || s != RawToken(server) || d != RawToken(device) {
+		t.Fatalf("raw identifier decoded incorrectly: %q, %q, %t", s, d, ok)
+	}
+	if _, _, ok := ParseRawIdentifier(id, source+"x"); ok {
+		t.Fatal("foreign source accepted")
+	}
+	for _, different := range []string{
+		RawIdentifier(source+"x", server, device),
+		RawIdentifier(source, device, server),
+		RawIdentifier(source, server, ""),
+		RawIdentifier(source, "", device),
+	} {
+		if different == id {
+			t.Fatal("two observations shared a registry identity")
+		}
+	}
+	if RawIdentifier("house/1", server, device) == RawIdentifier("house_1", server, device) {
+		t.Fatal("punctuation in MQTT prefixes collapsed two identities")
+	}
+	dev := Device{MeterSerial: server, RegistryID: id}
+	cfg := BuildConfig("bridge_meter_errors", SensorSpec{}, dev, "house/diagnostics")
+	info := cfg["device"].(map[string]any)
+	if ids := info["identifiers"].([]string); len(ids) != 1 || ids[0] != id || info["serial_number"] != server {
+		t.Fatalf("unexpected HA device: %v", info)
+	}
+	if len(cfg["default_entity_id"].(string)) > 255 || len(id) > 255 {
+		t.Fatal("valid long inputs exceeded Home Assistant's identifier limit")
 	}
 }
