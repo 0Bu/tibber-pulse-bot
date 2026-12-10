@@ -83,6 +83,7 @@ func TestUnitSymbol(t *testing.T) {
 		{0x1f, "VAh"},
 		{0x20, "varh"},
 		{0x07, "s"},
+		{0x08, "°"},
 		{0x09, "°C"},
 		{0xFF, ""}, // unknown
 	}
