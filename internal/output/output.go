@@ -482,12 +482,14 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
 
 func (m *MQTTSink) reconcileMeter(ctx context.Context) error {
 	if m.retractedFor != m.device.Identifier() {
-		// Completing the successor's previously observed typed ID can change
-		// its guard, even when the new server ID yields an FNN serial.
-		extendsSingleton := m.meterIDs.complete() &&
-			(m.retractedFor == discovery.RawIdentifier(m.prefix, m.serverID, "") ||
-				m.retractedFor == discovery.RawIdentifier(m.prefix, "", m.deviceID))
-		if !extendsSingleton {
+		// Completing a raw pair or recognizing its FNN serial can change
+		// the guard. Keep the cleanup proof only if the full pair confirms
+		// every typed ID that identified the previous successor.
+		server, device, wasRaw := discovery.ParseRawIdentifier(m.retractedFor, m.prefix)
+		sameSuccessor := wasRaw && m.meterIDs.complete() &&
+			(server == "" || server == discovery.RawToken(m.serverID)) &&
+			(device == "" || device == discovery.RawToken(m.deviceID))
+		if !sameSuccessor {
 			m.replayMu.Lock()
 			m.retractedAnchors = nil
 			m.replayMu.Unlock()
