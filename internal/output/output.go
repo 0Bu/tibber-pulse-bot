@@ -482,9 +482,16 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
 
 func (m *MQTTSink) reconcileMeter(ctx context.Context) error {
 	if m.retractedFor != m.device.Identifier() {
-		m.replayMu.Lock()
-		m.retractedAnchors = nil
-		m.replayMu.Unlock()
+		// Completing the successor's previously observed typed ID can change
+		// its guard, even when the new server ID yields an FNN serial.
+		extendsSingleton := m.meterIDs.complete() &&
+			(m.retractedFor == discovery.RawIdentifier(m.prefix, m.serverID, "") ||
+				m.retractedFor == discovery.RawIdentifier(m.prefix, "", m.deviceID))
+		if !extendsSingleton {
+			m.replayMu.Lock()
+			m.retractedAnchors = nil
+			m.replayMu.Unlock()
+		}
 		m.retractedFor = m.device.Identifier()
 	}
 	if m.discoverySerial != m.device.Identifier() {

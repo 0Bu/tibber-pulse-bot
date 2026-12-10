@@ -420,7 +420,11 @@ func (m *MQTTSink) classifyPending(entity retainedEntity, hostID, euiID string) 
 		// A different source may own the global key. Keep it until stronger
 		// retained evidence arrives or its operator removes it.
 		return pendingKeep
-	case cmp.Or(entity.registryID, entity.serial) == m.device.Identifier() || (entity.globalRaw && m.meterIDs.complete() && entity.meterIDs == entity.observed(m.meterIDs)):
+	case cmp.Or(entity.registryID, entity.serial) == m.device.Identifier():
+		return pendingRefresh
+	case entity.globalRaw && m.rawIdentity() && m.meterIDs.complete() && entity.meterIDs == entity.observed(m.meterIDs):
+		// Only a raw identity reuses the corroborated global entity topic.
+		// A newly identified FNN meter announces its own serial's topic.
 		return pendingRefresh
 	case !m.sameBridge(entity):
 		return pendingDrop

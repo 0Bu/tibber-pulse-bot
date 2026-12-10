@@ -51,36 +51,9 @@ fi
 # 2. Query Diagnostics Endpoints
 echo ""
 echo "[2/5] Querying bridge status, nodes, and metrics..."
-STATUS_JSON=$(bridge_curl -fsS "http://${BRIDGE_IP}/status.json?timeout=0")
-WIFI_RSSI=$(jq -er '.wifi_status.rssi | numbers' <<< "$STATUS_JSON")
-NODES_JSON=$(bridge_curl -fsS "http://${BRIDGE_IP}/nodes.json")
-NODE=$(jq -ce --argjson id "$NODE_ID" '
-  if type == "array" then first(.[] | select(.node_id == $id))
-  else select(.node_id == null or .node_id == $id) end
-  | select((.available | type) == "boolean")' <<< "$NODES_JSON")
-
-[[ -n "$WIFI_RSSI" && -n "$NODE" ]] || { echo "Missing WiFi RSSI or node availability" >&2; exit 1; }
-
-METRICS=""
-for endpoint in node_metrics.json metrics.json; do
-  if data=$(bridge_curl -fsS "http://${BRIDGE_IP}/${endpoint}?node_id=${NODE_ID}") &&
-     METRICS=$(jq -ce --argjson id "$NODE_ID" '
-       select(all(.node_id, .node.node_id, .node_status.node_id; . == null or . == $id))
-       | . as $env | (.node // .node_status // .) |
-       {battery_voltage: (.battery_voltage // .node_battery_voltage),
-        temperature: (.temperature // .node_temperature),
-        rssi: (.avg_rssi // .node_avg_rssi),
-        corrupt_readings: ($env.ir.invalid_meter_readings_count //
-          $env.hub.meter_corrupt_reading_count_recv //
-          $env.hub_attachments.meter_corrupt_reading_count_recv // .meter_corrupt_reading_count_recv)}
-       | with_entries(select(.value | type == "number")) | select(length > 0)' <<< "$data"); then
-    break
-  fi
-done
-[[ -n "$METRICS" ]] || { echo "No supported bridge metrics received" >&2; exit 1; }
-echo "  ✓ Status:   WiFi RSSI=${WIFI_RSSI} dBm"
-echo "  ✓ Node:     $NODE"
-echo "  ✓ Metrics:  $METRICS"
+# Use the same node selection, typed fields and fallback rules as the bot.
+LIVE_TEST_BRIDGE_HOST="$BRIDGE_IP" LIVE_TEST_NODE_ID="$NODE_ID" \
+  go test -count=1 -v ./.agents/skills/live-test/scripts
 
 # 3. SML Telegram Decoding via sml-inspect
 echo ""
@@ -221,8 +194,10 @@ else
     MQTT_FAIL=1
   fi
   if payloads diagnostics |
-     jq -es 'any(.[]; (.wifi_rssi | type) == "number" and (.bridge_available | type) == "boolean"
-       and ([.bridge_battery_voltage, .bridge_temperature, .meter_link_rssi, .corrupt_readings] | any(type == "number")))' >/dev/null; then
+     jq -es 'def integer: type == "number" and isfinite and floor == .;
+       any(.[]; (.wifi_rssi | integer) and (.bridge_available | type) == "boolean"
+       and (([.bridge_battery_voltage, .bridge_temperature, .meter_link_rssi] | any(type == "number" and isfinite))
+         or (.corrupt_readings | integer)))' >/dev/null; then
     echo "  ✓ Diagnostics JSON with WiFi, node and meter diagnostics"
   else
     echo "  ✗ Missing or incomplete diagnostics JSON" >&2

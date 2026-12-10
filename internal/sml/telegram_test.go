@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,20 +22,29 @@ var testOpenResponse = []byte{
 // power reading. Variants below change its measurement and renew both CRCs.
 func testPowerFrame(t *testing.T, value []byte, count int) []byte {
 	t.Helper()
+	return testPowerValues(t, slices.Repeat([][]byte{value}, count)...)
+}
+
+func testPowerValues(t *testing.T, values ...[]byte) []byte {
+	t.Helper()
 	original, err := os.ReadFile("testdata/power-minus-one.sml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	const responseHeader = 28
 	body := bytes.Clone(original[8 : 8+responseHeader])
+	count := len(values)
 	if count < 16 {
 		body = append(body, byte(0x70|count))
 	} else {
 		body = append(body, 0xf0|byte(count>>4), byte(count&15))
 	}
-	entry := append(bytes.Clone(original[8+responseHeader+1:8+responseHeader+1+14]), value...)
-	entry = append(entry, 1)
-	body = append(body, bytes.Repeat(entry, count)...)
+	entryHeader := original[8+responseHeader+1 : 8+responseHeader+1+14]
+	for _, value := range values {
+		body = append(body, entryHeader...)
+		body = append(body, value...)
+		body = append(body, 1)
+	}
 	body = append(body, 1, 1)
 	crc := gosml.Crc16Calculate(body, len(body))
 	body = append(body, 0x63, byte(crc>>8), byte(crc), 0)
@@ -79,6 +89,60 @@ func TestTruncatedFooterPreservesNextTelegram(t *testing.T) {
 		got, err := ParseTelegrams(payload)
 		if err != nil || len(got) != 1 || got[0][0].Value != 2 {
 			t.Errorf("%d missing footer bytes: telegrams %v, error %v", missing, got, err)
+		}
+	}
+}
+
+func TestFourByteTransportPadding(t *testing.T) {
+	first := testPowerFrame(t, []byte{0x52, 1}, 1)
+	if first[len(first)-3] != 0 {
+		t.Fatal("expected a four-byte-aligned SML file")
+	}
+	// A DZG meter sends an entire block of zero padding for an aligned file.
+	padded := bytes.Join([][]byte{first[:len(first)-8], {0, 0, 0, 0}, first[len(first)-8:]}, nil)
+	padded[len(padded)-3] = 4
+	binary.BigEndian.PutUint16(padded[len(padded)-2:], gosml.Crc16Calculate(padded, len(padded)-2))
+	second := testPowerFrame(t, []byte{0x52, 2}, 1)
+	got, err := ParseTelegrams(bytes.Join([][]byte{padded, second}, nil))
+	if err != nil || len(got) != 2 || got[0][0].Value != 1 || got[1][0].Value != 2 {
+		t.Fatalf("padded file and successor: %v, %v", got, err)
+	}
+	for _, invalid := range []string{"nonzero padding", "wrong checksum"} {
+		damaged := bytes.Clone(padded)
+		if invalid == "nonzero padding" {
+			damaged[len(damaged)-9] = 1
+			binary.BigEndian.PutUint16(damaged[len(damaged)-2:], gosml.Crc16Calculate(damaged, len(damaged)-2))
+		} else {
+			damaged[len(damaged)-1] ^= 1
+		}
+		if got, err := ParseTelegrams(damaged); err == nil || len(got) != 0 {
+			t.Errorf("%s: frames %v, error %v", invalid, got, err)
+		}
+	}
+}
+
+func TestStructuredTimePreservesScalarReadings(t *testing.T) {
+	first, last := []byte{0x52, 7}, []byte{0x52, 9}
+	// SML 1.04 ListType.smlTime containing a seconds index.
+	structured := []byte{0x72, 0x62, 1, 0x72, 0x62, 1, 0x65, 0, 0x1e, 0x3f, 0x50}
+	frame := testPowerValues(t, first, structured, last)
+	rows, err := ParseFrames(frame)
+	if err != nil || len(rows) != 5 || rows[0].Value != 7 || rows[1].Value != 9 {
+		t.Fatalf("mixed list: %v, error %v", rows, err)
+	}
+	invalidChoice := bytes.Clone(structured)
+	invalidChoice[1] = 0x52                             // a CHOICE tag must be unsigned
+	truncatedValue := []byte{0x72, 0x62, 1, 0x8f, 0x0f} // declares 255 octets
+	badCRC := bytes.Clone(frame)
+	badCRC[len(badCRC)-8-int(badCRC[len(badCRC)-3])-2] ^= 1
+	binary.BigEndian.PutUint16(badCRC[len(badCRC)-2:], gosml.Crc16Calculate(badCRC, len(badCRC)-2))
+	for _, invalid := range [][]byte{
+		testPowerValues(t, first, invalidChoice, last),
+		testPowerValues(t, first, truncatedValue, last),
+		badCRC,
+	} {
+		if got, err := ParseFrames(invalid); err == nil || len(got) != 0 {
+			t.Errorf("invalid message: readings %v, error %v", got, err)
 		}
 	}
 }
