@@ -34,7 +34,7 @@ bash .agents/skills/live-test/scripts/run_live_test.sh
    - Queries `http://<bridge-ip>/status.json?timeout=0` with `admin:<password>`.
    - Confirms HTTP 200 and validates credentials.
 2. **Bridge Diagnostics & Nodes**:
-   - Fetches WiFi RSSI, bridge battery voltage, bridge temperature, and link RSSI from `/nodes.json` and `/node_metrics.json` (legacy fallback `/metrics.json`).
+   - Requires WiFi RSSI from `/status.json`, boolean availability for the selected node from `/nodes.json`, and at least one numeric meter diagnostic from `/node_metrics.json` (legacy fallback `/metrics.json`). Supported diagnostics are battery voltage, temperature, link RSSI and the cumulative corrupt-reading count. A valid alias or measurement remains usable when another optional field is malformed. An explicitly returned node ID must match the requested node.
 3. **SML Binary Parsing**:
    - Fetches binary SML telegram from `/node_data.json?node_id=1` (legacy fallback `/data.json`).
    - Pipes into `cmd/sml-inspect` and requires a decoded meter serial, server ID or device ID.
