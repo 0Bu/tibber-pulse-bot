@@ -495,10 +495,11 @@ fixture_commit "$release_repo" "initial image"
 first=$(git -C "$release_repo" rev-parse HEAD)
 git -C "$release_repo" push -q origin main
 expect 0 "initial release tag" release_is "$first" v0.1.0
-sed -i 's/reading = 1/reading = 42/' "$release_repo/meter.go"
+replace_in_file() { sed -i.bak "$1" "$2" && rm -f "$2.bak"; }
+replace_in_file 's/reading = 1/reading = 42/' "$release_repo/meter.go"
 fixture_commit "$release_repo" "image change with failing checks"
 older=$(git -C "$release_repo" rev-parse HEAD)
-sed -i 's/reading != 1/reading != 42/' "$release_repo/meter_test.go"
+replace_in_file 's/reading != 1/reading != 42/' "$release_repo/meter_test.go"
 fixture_commit "$release_repo" "fix only the test"
 newer=$(git -C "$release_repo" rev-parse HEAD)
 git -C "$release_repo" push -q origin main
@@ -533,11 +534,11 @@ expect 1 "rejected push leaves no local candidate tag" git -C "$release_repo" sh
 git --git-dir="$t/release-origin" update-ref -d refs/tags/v0.1.2 "$newer"
 expect 0 "later docs allow release of the original checked image" release_is "$candidate" v0.1.2
 expect 0 "later docs do not release that image twice" release_is HEAD ""
-sed -i 's/reading = 42/reading = 2/' "$release_repo/meter.go"
-sed -i 's/reading != 42/reading != 2/' "$release_repo/meter_test.go"
+replace_in_file 's/reading = 42/reading = 2/' "$release_repo/meter.go"
+replace_in_file 's/reading != 42/reading != 2/' "$release_repo/meter_test.go"
 fixture_commit "$release_repo" "tested image change"
 green=$(git -C "$release_repo" rev-parse HEAD)
-sed -i 's/reading = 2/reading = 3/' "$release_repo/meter.go"
+replace_in_file 's/reading = 2/reading = 3/' "$release_repo/meter.go"
 fixture_commit "$release_repo" "later code breaks the test"
 git -C "$release_repo" push -q origin main
 expect 0 "a later failing push leaves the prior green code releasable" release_is "$green" v0.1.3

@@ -580,3 +580,87 @@ func TestReturningMeterReusesItsScopedPair(t *testing.T) {
 		previous = guard
 	}
 }
+
+func TestHandoverRetractsHistoricAnchorAfterLateSensor(t *testing.T) {
+	power := historicRawConfig(t, "power_total", "0101", "0101", "0202")
+	energy := historicRawConfig(t, "energy_import_total", "0101", "0101", "0202")
+	for range 20 {
+		c := newFakeMQTTClient()
+		m := newTestMQTTSink(c, "homeassistant")
+		var deliver mqtt.MessageHandler
+		c.subFunc = func(_ string, _ byte, h mqtt.MessageHandler) mqtt.Token {
+			deliver = h
+			h(c, power)
+			return &fakeToken{}
+		}
+		if err := m.Publish(t.Context(), []sml.Reading{
+			{Name: "server_id", Raw: "0101"}, {Name: "device_id", Raw: "0202"}, {Name: "power_total", Value: 7},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		deliver(c, energy)
+		if err := m.Publish(t.Context(), []sml.Reading{
+			{Name: "server_id", Raw: "0303"}, {Name: "device_id", Raw: "0404"}, {Name: "power_total", Value: 9},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, cfg := range []*fakeMQTTMessage{power, energy} {
+			if msg, ok := c.message(cfg.topic); !ok || !msg.retain || msg.payload != "" {
+				t.Fatalf("historic topic %s was not retracted on handover: %#v", cfg.topic, msg)
+			}
+		}
+	}
+}
+
+type failNthTombstone struct {
+	*fakeMQTTClient
+	failOn  int
+	count   int
+	handler mqtt.MessageHandler
+}
+
+func (c *failNthTombstone) Subscribe(topic string, qos byte, h mqtt.MessageHandler) mqtt.Token {
+	c.handler = h
+	return c.fakeMQTTClient.Subscribe(topic, qos, h)
+}
+
+func (c *failNthTombstone) Publish(topic string, qos byte, retain bool, payload any) mqtt.Token {
+	if s, ok := payload.(string); ok && s == "" {
+		c.count++
+		if c.count == c.failOn {
+			return &fakeToken{err: context.DeadlineExceeded}
+		}
+		tok := c.fakeMQTTClient.Publish(topic, qos, retain, payload)
+		if c.handler != nil {
+			c.handler(c, liveConfigMessage{&fakeMQTTMessage{topic: topic}})
+		}
+		return tok
+	}
+	return c.fakeMQTTClient.Publish(topic, qos, retain, payload)
+}
+
+func TestStaleCleanupRetriesWithoutOrphaningHistoricSensors(t *testing.T) {
+	power := historicRawConfig(t, "power_total", "0101", "0101", "0202")
+	energy := historicRawConfig(t, "energy_import_total", "0101", "0101", "0202")
+	voltage := historicRawConfig(t, "voltage_l1", "0101", "0101", "0202")
+	for _, failOn := range []int{1, 2, 3} {
+		c := &failNthTombstone{fakeMQTTClient: newFakeMQTTClient(), failOn: failOn}
+		m := newTestMQTTSink(c.fakeMQTTClient, "homeassistant")
+		m.client = c
+		replayConfigs(c.fakeMQTTClient, power, energy, voltage)
+		readings := []sml.Reading{
+			{Name: "server_id", Raw: "0303"}, {Name: "device_id", Raw: "0404"}, {Name: "power_total", Value: 9},
+		}
+		if err := m.Publish(t.Context(), readings); err == nil {
+			t.Fatalf("failOn=%d: expected tombstone failure", failOn)
+		}
+		if err := m.Publish(t.Context(), readings); err != nil {
+			t.Fatalf("failOn=%d: retry failed: %v", failOn, err)
+		}
+		for _, cfg := range []*fakeMQTTMessage{power, energy, voltage} {
+			if msg, ok := c.message(cfg.topic); !ok || !msg.retain || msg.payload != "" {
+				t.Fatalf("failOn=%d: historic topic %s was orphaned: %#v", failOn, cfg.topic, msg)
+			}
+		}
+	}
+}

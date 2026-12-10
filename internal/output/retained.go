@@ -309,59 +309,94 @@ func (m *MQTTSink) sameBridge(e retainedEntity) bool {
 	return strings.EqualFold(ours.Hostname(), u.Hostname()) && cmp.Or(ours.Port(), "80") == cmp.Or(u.Port(), "80")
 }
 
-func (m *MQTTSink) clearStaleConfigs(ctx context.Context) error {
-	var retracted []string
+type pendingAction int
+
+const (
+	pendingKeep pendingAction = iota
+	pendingDrop
+	pendingRefresh
+	pendingRetract
+)
+
+func (m *MQTTSink) classifyPending(entity retainedEntity, hostID, euiID string) pendingAction {
+	switch {
+	case entity.legacy:
+		if entity.serial != hostID && (m.legacyEUI == "" || entity.serial != euiID) {
+			if m.legacyEUI != "" {
+				return pendingDrop
+			}
+			return pendingKeep
+		}
+		return pendingRetract
+	case m.device.MeterSerial == "":
+		return pendingKeep
+	case entity.globalRaw && !m.ownsLegacy(entity):
+		// A different source may own the global key. Keep it until stronger
+		// retained evidence arrives or its operator removes it.
+		return pendingKeep
+	case cmp.Or(entity.registryID, entity.serial) == m.device.Identifier() || (entity.globalRaw && m.meterIDs.complete() && entity.meterIDs == entity.observed(m.meterIDs)):
+		return pendingRefresh
+	case !m.sameBridge(entity):
+		return pendingDrop
+	}
+	if !entity.legacy && m.rawIdentity() && !m.meterIDs.complete() {
+		_, conflict := entity.compare(entity.observed(m.meterIDs))
+		if !conflict {
+			return pendingKeep
+		}
+	}
+	return pendingRetract
+}
+
+func (m *MQTTSink) retractPending(ctx context.Context, retractAnchors bool) error {
 	hostID := (discovery.LegacyBridgeDevice{Host: m.device.BridgeHost}).Identifier()
 	euiID := (discovery.LegacyBridgeDevice{EUI: m.legacyEUI}).Identifier()
 	for topic, entity := range m.pending {
-		switch {
-		case entity.legacy:
-			if entity.serial != hostID && (m.legacyEUI == "" || entity.serial != euiID) {
-				if m.legacyEUI != "" {
-					delete(m.pending, topic)
-				}
-				continue
-			}
-		case m.device.MeterSerial == "":
+		isAnchor := entity.globalRaw && entity.name == "power_total"
+		if isAnchor != retractAnchors {
 			continue
-		case entity.globalRaw && !m.ownsLegacy(entity):
-			// A different source may own the global key. Keep it until stronger
-			// retained evidence arrives or its operator removes it.
-			continue
-		case cmp.Or(entity.registryID, entity.serial) == m.device.Identifier() || (entity.globalRaw && m.meterIDs.complete() && entity.meterIDs == entity.observed(m.meterIDs)):
-			// Refresh pre-upgrade configs even if a field is now absent.
-			values := map[string]any{entity.name: nil}
-			var err error
-			if entity.diagnostic {
-				err = m.announceValues(ctx, values, discovery.Diagnostics, m.diagnosticsDiscovered, "/diagnostics", m.diagnosticsExpireAfter)
-			} else {
-				err = m.announceValues(ctx, values, discovery.Sensors, m.readingsDiscovered, "/readings", m.readingsExpireAfter)
-			}
-			if err != nil {
+		}
+		switch m.classifyPending(entity, hostID, euiID) {
+		case pendingDrop:
+			delete(m.pending, topic)
+		case pendingRetract:
+			if err := m.publish(ctx, topic, true, ""); err != nil {
 				return err
 			}
 			delete(m.pending, topic)
-			continue
-		case !m.sameBridge(entity):
-			delete(m.pending, topic)
+			delete(m.history, topic)
+		}
+	}
+	return nil
+}
+
+func (m *MQTTSink) clearStaleConfigs(ctx context.Context) error {
+	// Retract dependent global sensors while their power_total anchor still
+	// confirms ownership in m.history, even across retries.
+	if err := m.retractPending(ctx, false); err != nil {
+		return err
+	}
+	if err := m.retractPending(ctx, true); err != nil {
+		return err
+	}
+	hostID := (discovery.LegacyBridgeDevice{Host: m.device.BridgeHost}).Identifier()
+	euiID := (discovery.LegacyBridgeDevice{EUI: m.legacyEUI}).Identifier()
+	for topic, entity := range m.pending {
+		if m.classifyPending(entity, hostID, euiID) != pendingRefresh {
 			continue
 		}
-		if !entity.legacy && m.rawIdentity() && !m.meterIDs.complete() {
-			_, conflict := entity.compare(entity.observed(m.meterIDs))
-			if !conflict {
-				continue
-			}
+		// Refresh pre-upgrade configs even if a field is now absent.
+		values := map[string]any{entity.name: nil}
+		var err error
+		if entity.diagnostic {
+			err = m.announceValues(ctx, values, discovery.Diagnostics, m.diagnosticsDiscovered, "/diagnostics", m.diagnosticsExpireAfter)
+		} else {
+			err = m.announceValues(ctx, values, discovery.Sensors, m.readingsDiscovered, "/readings", m.readingsExpireAfter)
 		}
-		if err := m.publish(ctx, topic, true, ""); err != nil {
+		if err != nil {
 			return err
 		}
-		retracted = append(retracted, topic)
-	}
-	// Keep the evidence for the entire batch if a later tombstone needs a
-	// retry. An already acknowledged tombstone is safe to send again.
-	for _, topic := range retracted {
 		delete(m.pending, topic)
-		delete(m.history, topic)
 	}
 	return nil
 }

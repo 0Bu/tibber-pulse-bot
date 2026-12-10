@@ -467,19 +467,33 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
 		return nil
 	}
 	if m.discoverySerial != m.device.Identifier() {
-		var retracted []string
-		for _, entity := range m.entityTopics {
+		for name, entity := range m.entityTopics {
+			if name == "power_total" && entity.historic {
+				continue
+			}
 			if entity.historic && !m.ownsLegacy(m.history[entity.topic]) {
 				continue
 			}
 			if err := m.publish(ctx, entity.topic, true, ""); err != nil {
 				return err
 			}
-			retracted = append(retracted, entity.topic)
+			delete(m.entityTopics, name)
+			delete(m.pending, entity.topic)
+			delete(m.history, entity.topic)
 		}
-		for _, topic := range retracted {
-			delete(m.pending, topic)
-			delete(m.history, topic)
+		if anchor, ok := m.entityTopics["power_total"]; ok && anchor.historic {
+			// Retract late-replayed dependent sensors before removing the shared
+			// power_total anchor from m.history.
+			if err := m.retractPending(ctx, false); err != nil {
+				return err
+			}
+			if m.ownsLegacy(m.history[anchor.topic]) {
+				if err := m.publish(ctx, anchor.topic, true, ""); err != nil {
+					return err
+				}
+				delete(m.pending, anchor.topic)
+				delete(m.history, anchor.topic)
+			}
 		}
 		clear(m.entityTopics)
 		clear(m.readingsDiscovered)
