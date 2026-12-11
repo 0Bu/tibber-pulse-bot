@@ -39,7 +39,7 @@ All live state uses shared JSON documents (no per-value state topics):
 **Readings fields (`<topic-prefix>/readings`):**
 - Power / energy: `power_total`, `power_l1`/`l2`/`l3` [W]; `energy_import_total`, `energy_export_total`, `energy_import_t1`/`t2`, `energy_export_t1`/`t2` [Wh]
 - Grid: `voltage_l1`/`l2`/`l3` [V]; `current_l1`/`l2`/`l3` [A]; `frequency` [Hz]
-- Identity: `manufacturer` (3-char ASCII, e.g. `LGZ`), `meter_serial` (FNN serial e.g. `LGZ-81199038`, or topic-scoped ID), `server_id` (`1-0:96.1.0*255` or SML header hex), `device_id` (`1-0:0.0.9*255`)
+- Identity: `manufacturer` (2–8 uppercase ASCII letters from the meter, e.g. `HAGER`, or a three-letter code decoded from its FNN server ID, e.g. `LGZ`), `meter_serial` (FNN serial e.g. `LGZ-81199038`, or topic-scoped ID), `server_id` (`1-0:96.1.0*255` or SML header hex), `device_id` (`1-0:0.0.9*255`)
 - Unknown OBIS codes: nested under `obis`, e.g. `{"obis":{"1-0:96.50.1*1":7}}`.
 
 The OBIS server ID takes precedence. If the list supplies only an equipment ID,

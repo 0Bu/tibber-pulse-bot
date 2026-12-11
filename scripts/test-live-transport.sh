@@ -83,11 +83,21 @@ go() {
     cp "$TEST_INSPECT_BIN" "$3"
   fi
 }
+export MQTT_ID_LOG="$tmp/mqtt-ids"
+record_id() {
+  local role=$1 option=$2
+  shift 2
+  while (( $# )) && [[ $1 != "$option" ]]; do shift; done
+  printf '%s %s %s\n' "$test_run" "$role" "${2:-}" >> "$MQTT_ID_LOG"
+}
 python3() {
   # Stand in for run_for's timed bot subprocess. Its arguments still come
   # from the real script, including the verbosity required for confirmation.
   local transport=$STDOUT_TRANSPORT
-  [[ " $* " != *" --mqtt-host "* ]] || transport=$MQTT_TRANSPORT
+  if [[ " $* " == *" --mqtt-host "* ]]; then
+    transport=$MQTT_TRANSPORT
+    record_id bot --mqtt-client-id "$@"
+  fi
   echo '--- meter (2 readings) ---'
   if [[ $transport != unknown && $transport != poll && " $* " == *" -v "* ]]; then
     echo 'ws: published first SML telegram'
@@ -98,6 +108,7 @@ python3() {
 }
 mosquitto_sub() {
   local prefix discovery
+  record_id subscriber -i "$@"
   while (( $# )); do
     if [[ $1 != -t ]]; then shift; continue; fi
     case $2 in */pulse/#) prefix=${2%/#} ;; *) discovery=${2%/+/+/config} ;; esac
@@ -110,13 +121,19 @@ mosquitto_sub() {
   echo "$prefix/status offline"
 }
 sleep() { :; }
-export -f curl go python3 mosquitto_sub sleep
+export -f curl go python3 mosquitto_sub sleep record_id
 # timeout starts the publisher as an external command.
-printf '#!/bin/sh\nexit 0\n' > "$tmp/mosquitto_pub"
+cat > "$tmp/mosquitto_pub" <<'PUB'
+#!/usr/bin/env bash
+if [[ " $* " == *" -r "* ]]; then role=cleanup; else role=probe; fi
+record_id "$role" -i "$@"
+PUB
 chmod +x "$tmp/mosquitto_pub"
 
+export test_run=0
 check() {
   local strict=$1 stdout_transport=$2 mqtt_transport=$3 want=$4 result=0
+  test_run=$((test_run + 1))
   printf '%s' "$LIVE_STATUS" > "$tmp/status.json"
   printf '%s' "$LIVE_NODES" > "$tmp/nodes.json"
   printf '%s' "$MODERN_METRICS" > "$tmp/node_metrics.json"
@@ -188,4 +205,14 @@ MODERN_DATA="$tmp/limit.sml" EXPECTED_CAPTURE="$tmp/limit.sml" EXPECTED_ROUTES=/
   check 1 push push 0 'HTTP data: /node_data.json (1048576 bytes'
 MODERN_DATA="$tmp/oversized.sml" EXPECTED_CAPTURE="$fixture" EXPECTED_ROUTES='/node_data.json /data.json' \
   check 1 push push 0 'HTTP data: /data.json'
+command python3 - "$MQTT_ID_LOG" <<'IDS'
+import pathlib, re, sys
+
+by_id = {}
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    run, role, client_id = line.split(" ")
+    assert re.fullmatch(r"[a-zA-Z0-9]{1,23}", client_id), (run, role, client_id)
+    assert by_id.setdefault(client_id, (run, role)) == (run, role), client_id
+assert {role for run, role in by_id.values() if run == "1"} == {"probe", "subscriber", "bot", "cleanup"}
+IDS
 echo "Live-test transport checks passed."

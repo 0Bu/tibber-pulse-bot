@@ -23,7 +23,7 @@ export TIBBER_PULSE_PASSWORD="$PASSWORD"
 CURL_PW=${PASSWORD//\\/\\\\}
 CURL_PW=${CURL_PW//\"/\\\"}
 bridge_curl() { printf 'user = "admin:%s"\n' "$CURL_PW" | curl --max-time 10 -K - "$@"; }
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/tibber.XXXXXXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 [[ "$NODE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid node ID" >&2; exit 1; }
 
@@ -137,6 +137,9 @@ echo ""
 echo "[5/5] MQTT round-trip against ${MQTT_HOST}..."
 LT_PREFIX="tibber-livetest/${work##*/}/pulse"
 LT_DISCOVERY="tibber-livetest/${work##*/}/homeassistant"
+# Strict MQTT 3.1.1 brokers accept 1–23 ASCII alphanumerics. Give every
+# participant a distinct ID using the random suffix for this test run.
+LT_CLIENT="lt${work##*.}"
 # Skipping is explicit: AGENTS.md's verification protocol requires the MQTT
 # round-trip, so an unavailable broker fails the run unless the operator opts
 # out with LIVE_TEST_SKIP_MQTT=1 (and then must not tick the $live-test gate).
@@ -148,7 +151,7 @@ elif ! command -v mosquitto_pub >/dev/null 2>&1 || ! command -v mosquitto_sub >/
   exit 1
 # A plain publish proves the broker accepts connections on any broker, unlike
 # reading $SYS topics, which may be disabled or ACL-blocked.
-elif ! timeout 5 mosquitto_pub -h "$MQTT_HOST" -t "${LT_PREFIX}/probe" -n >/dev/null 2>&1; then
+elif ! timeout 5 mosquitto_pub -h "$MQTT_HOST" -i "${LT_CLIENT}Probe" -t "${LT_PREFIX}/probe" -n >/dev/null 2>&1; then
   echo "  ✗ broker ${MQTT_HOST} not reachable (set LIVE_TEST_SKIP_MQTT=1 to skip)" >&2
   exit 1
 fi
@@ -156,7 +159,7 @@ if [[ -n "$MQTT_SKIPPED" ]]; then
   echo "  - skipped ($MQTT_SKIPPED)"
 else
   MQTT_LOG="$work/mqtt.log"
-  mosquitto_sub -h "$MQTT_HOST" -v -W 25 \
+  mosquitto_sub -h "$MQTT_HOST" -i "${LT_CLIENT}Sub" -v -W 25 \
     -t "${LT_PREFIX}/#" -t "${LT_DISCOVERY}/+/+/config" >"$MQTT_LOG" 2>/dev/null &
   SUB_PID=$!
   sleep 1
@@ -165,7 +168,7 @@ else
     --pulse-host "$BRIDGE_IP" --pulse-node "$NODE_ID" \
     --mode push -v --ws-idle-timeout 5s --interval 3s \
     --mqtt-host "$MQTT_HOST" --mqtt-topic "$LT_PREFIX" \
-    --mqtt-client-id "tibber-pulse-bot-livetest-$$" \
+    --mqtt-client-id "${LT_CLIENT}Bot" \
     --metrics-interval 2s --ha-discovery --ha-discovery-prefix "$LT_DISCOVERY" --quiet > "$work/mqtt-bot.log" 2>&1 || { tail -n 5 "$work/mqtt-bot.log" >&2; MQTT_FAIL=1; }
   check_transport "MQTT run" "$work/mqtt-bot.log" || MQTT_FAIL=1
   wait "$SUB_PID" 2>/dev/null || true
@@ -197,7 +200,7 @@ else
   # Clear the retained test topics again.
   if command -v mosquitto_pub >/dev/null 2>&1; then
     for t in "${LT_PREFIX}/status" $(grep -oE "^${LT_DISCOVERY}/[^ ]+/config" "$MQTT_LOG" | sort -u); do
-      mosquitto_pub -h "$MQTT_HOST" -r -n -t "$t" || true
+      mosquitto_pub -h "$MQTT_HOST" -i "${LT_CLIENT}Clean" -r -n -t "$t" || true
     done
   fi
   rm -f "$MQTT_LOG"

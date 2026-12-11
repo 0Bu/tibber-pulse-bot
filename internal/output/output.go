@@ -352,7 +352,7 @@ func readingState(readings []sml.Reading) map[string]any {
 		}
 		if r.Name != "" {
 			if r.Name == "manufacturer" {
-				if str, ok := value.(string); ok && !isCleanManufacturer(str) {
+				if str, ok := value.(string); !ok || !isCleanManufacturer(str) {
 					continue
 				}
 			}
