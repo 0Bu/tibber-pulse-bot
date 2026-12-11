@@ -1,6 +1,6 @@
 image:
   repository: ghcr.io/0bu/tibber-pulse-bot
-  tag: 1.0.59@sha256:5f22ef968fbdfc1c5046747123147e0a1199ff9831dc3353b8dd635406fb40d9
+  tag: 1.0.60@sha256:51b291bd4137da02f114137c8718f6a3ef7959d01d8f56008d09120784405104
   pullPolicy: IfNotPresent
 
 # Tibber Pulse Bridge connection
