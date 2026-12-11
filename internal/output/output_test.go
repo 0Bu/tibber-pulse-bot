@@ -424,37 +424,21 @@ func TestTOCTOUAtomicReservation(t *testing.T) {
 }
 
 func TestReadingStatePreservesCleanManufacturer(t *testing.T) {
-	t.Run("clean followed by hex preserves clean", func(t *testing.T) {
-		readings := []sml.Reading{
-			{Name: "manufacturer", Raw: "LGZ"},
-			{Name: "manufacturer", Raw: "4c475a"},
+	clean := sml.Reading{Name: "manufacturer", Raw: "LGZ"}
+	for _, invalid := range []sml.Reading{
+		{Name: "manufacturer", Raw: "4c475a"},
+		{Name: "manufacturer", Value: 7},
+		{Name: "manufacturer", Bool: ptr(true)},
+	} {
+		for _, readings := range [][]sml.Reading{{clean, invalid}, {invalid, clean}} {
+			if got := readingState(readings)["manufacturer"]; got != "LGZ" {
+				t.Errorf("readings %v yielded manufacturer %v, want LGZ", readings, got)
+			}
 		}
-		state := readingState(readings)
-		if state["manufacturer"] != "LGZ" {
-			t.Errorf("readingState manufacturer = %v, want LGZ", state["manufacturer"])
+		if got, ok := readingState([]sml.Reading{invalid})["manufacturer"]; ok {
+			t.Errorf("invalid manufacturer %v published as %v", invalid, got)
 		}
-	})
-
-	t.Run("hex followed by clean preserves clean", func(t *testing.T) {
-		readings := []sml.Reading{
-			{Name: "manufacturer", Raw: "4c475a"},
-			{Name: "manufacturer", Raw: "LGZ"},
-		}
-		state := readingState(readings)
-		if state["manufacturer"] != "LGZ" {
-			t.Errorf("readingState manufacturer = %v, want LGZ", state["manufacturer"])
-		}
-	})
-
-	t.Run("hex alone is excluded from state", func(t *testing.T) {
-		readings := []sml.Reading{
-			{Name: "manufacturer", Raw: "4c475a"},
-		}
-		state := readingState(readings)
-		if _, ok := state["manufacturer"]; ok {
-			t.Errorf("hex manufacturer should be excluded, got: %v", state["manufacturer"])
-		}
-	})
+	}
 }
 
 func TestNonFNNMeterSerialFallback(t *testing.T) {
