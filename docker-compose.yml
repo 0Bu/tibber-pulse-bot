@@ -3,7 +3,7 @@ services:
     # Published image, pinned by digest and kept current by Renovate
     # (docker-compose changes intentionally do NOT trigger a tag/build).
     # For the source build command, see docs/REFERENCE.md#output--deployment-notes.
-    image: ghcr.io/0bu/tibber-pulse-bot:1.0.59@sha256:5f22ef968fbdfc1c5046747123147e0a1199ff9831dc3353b8dd635406fb40d9
+    image: ghcr.io/0bu/tibber-pulse-bot:1.0.60@sha256:51b291bd4137da02f114137c8718f6a3ef7959d01d8f56008d09120784405104
     restart: unless-stopped
     # Same hardening as the Helm chart (AGENTS.md > Container Security).
     read_only: true
