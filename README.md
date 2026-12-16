@@ -10,7 +10,7 @@ Docker (published digest, updated by Renovate):
 
 ```bash
 docker run --rm -e TIBBER_PULSE_PASSWORD=XXXX-XXXX \
-  ghcr.io/0bu/tibber-pulse-bot:1.0.60@sha256:51b291bd4137da02f114137c8718f6a3ef7959d01d8f56008d09120784405104 \
+  ghcr.io/0bu/tibber-pulse-bot:1.0.61@sha256:cf7e7655d62e2fcc80fa30a30e236c77acda62d8cfec4c4f24140cbc5dccc23d \
   --pulse-host 192.168.107.118 --mqtt-host 192.168.1.27
 ```
 
