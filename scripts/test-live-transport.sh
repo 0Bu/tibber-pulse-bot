@@ -106,29 +106,66 @@ python3() {
     echo 'switching to poll mode'
   fi
 }
-mosquitto_sub() {
-  local prefix discovery
-  record_id subscriber -i "$@"
-  while (( $# )); do
-    if [[ $1 != -t ]]; then shift; continue; fi
-    case $2 in */pulse/#) prefix=${2%/#} ;; *) discovery=${2%/+/+/config} ;; esac
-    shift 2
-  done
-  echo "$prefix/status online"
-  echo "$prefix/readings" '{"power_total":-1}'
-  echo "$prefix/diagnostics" "$MQTT_DIAGNOSTICS"
-  printf '%s/sensor/example/config {"availability_topic":"%s/status"}\n' "$discovery" "$prefix"
-  echo "$prefix/status offline"
-}
 sleep() { :; }
-export -f curl go python3 mosquitto_sub sleep record_id
-# timeout starts the publisher as an external command.
-cat > "$tmp/mosquitto_pub" <<'PUB'
+export -f curl go python3 sleep record_id
+# timeout starts docker as an external command.
+cat > "$tmp/docker" <<'DOCKER'
 #!/usr/bin/env bash
-if [[ " $* " == *" -r "* ]]; then role=cleanup; else role=probe; fi
-record_id "$role" -i "$@"
-PUB
-chmod +x "$tmp/mosquitto_pub"
+set -euo pipefail
+subcmd=${1:-}
+shift || true
+case "$subcmd" in
+  info|image|pull|rm) exit 0 ;;
+  run) ;;
+  *) echo "unexpected docker subcommand: $subcmd" >&2; exit 1 ;;
+esac
+
+entry=""
+while (( $# )); do
+  case "$1" in
+    --rm) shift ;;
+    --name) shift 2 ;;
+    --entrypoint) entry=$2; shift 2 ;;
+    -*) shift ;;
+    *) shift; break ;;  # image name
+  esac
+done
+
+client_id=""
+args=("$@")
+for (( idx=0; idx<${#args[@]}; idx++ )); do
+  if [[ "${args[$idx]}" == "-i" && $((idx + 1)) -lt ${#args[@]} ]]; then
+    client_id="${args[$((idx + 1))]}"
+    break
+  fi
+done
+
+case "$entry" in
+  mosquitto_pub)
+    if [[ " $* " == *" -r "* ]]; then role=cleanup; else role=probe; fi
+    printf '%s %s %s\n' "$test_run" "$role" "$client_id" >> "$MQTT_ID_LOG"
+    ;;
+  mosquitto_sub)
+    printf '%s %s %s\n' "$test_run" subscriber "$client_id" >> "$MQTT_ID_LOG"
+    prefix="" discovery=""
+    while (( $# )); do
+      if [[ $1 != -t ]]; then shift; continue; fi
+      case $2 in */pulse/#) prefix=${2%/#} ;; *) discovery=${2%/+/+/config} ;; esac
+      shift 2
+    done
+    echo "$prefix/status online"
+    echo "$prefix/readings" '{"power_total":-1}'
+    echo "$prefix/diagnostics" "$MQTT_DIAGNOSTICS"
+    printf '%s/sensor/example/config {"availability_topic":"%s/status"}\n' "$discovery" "$prefix"
+    echo "$prefix/status offline"
+    ;;
+  *)
+    echo "unexpected docker entrypoint: $entry" >&2
+    exit 1
+    ;;
+esac
+DOCKER
+chmod +x "$tmp/docker"
 
 export test_run=0
 check() {
