@@ -30,7 +30,7 @@ comment or in code fences are ignored by scripts/check-pr-gates.sh.
      not apply; a required line that is missing fails the check. Renovate PRs
      touching only Renovate-managed files need no records. -->
 
-- [ ] `$code-review` clean — merge gate @ <sha> (always: /code-review, no blocking finding)
+- [ ] `$code-review` clean — merge gate @ <sha> (always: $code-review, no blocking finding)
 - [ ] `$project-audit` clean — merge gate @ <sha> (always: no doc drift, beyond what check-drift.sh sees)
 - [ ] `$pr-hygiene-review` clean — merge gate @ <sha> (always: commits, PR text and diff free of personal data and secrets, English)
 - [ ] `$ha-discovery-validate` clean — merge gate @ <sha> (if `internal/discovery|output|sml/` or `cmd/tibber-pulse-bot/` changed)
