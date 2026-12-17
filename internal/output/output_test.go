@@ -112,16 +112,40 @@ func TestDiagnosticStateOmitsFailedOptionalEndpoints(t *testing.T) {
 	}
 }
 
-func TestShort(t *testing.T) {
-	tests := map[string]string{
-		"power_total": "P", "energy_import_total": "Eimp",
-		"energy_export_total": "Eexp", "voltage_l1": "U1",
-		"current_l3": "I3", "frequency": "f", "other": "other",
+func TestCompactStdoutFields(t *testing.T) {
+	readings := []sml.Reading{
+		{Name: "power_total", Value: 1, Unit: "W"},
+		{Name: "power_l1", Value: 2, Unit: "W"},
+		{Name: "power_l2", Value: 3, Unit: "W"},
+		{Name: "power_l3", Value: 4, Unit: "W"},
+		{Name: "energy_import_total", Value: 5, Unit: "Wh"},
+		{Name: "energy_export_total", Value: 6, Unit: "Wh"},
+		{Name: "voltage_l1", Value: 230, Unit: "V"},
+		{Name: "voltage_l2", Value: 231, Unit: "V"},
+		{Name: "voltage_l3", Value: 232, Unit: "V"},
+		{Name: "current_l1", Value: 1.5, Unit: "A"},
+		{Name: "current_l2", Value: 2.5, Unit: "A"},
+		{Name: "current_l3", Value: 3.5, Unit: "A"},
+		{Name: "frequency", Value: 50, Unit: "Hz"},
+		{Name: "other", Value: 99, Unit: "W"},
 	}
-	for in, want := range tests {
-		if got := short(in); got != want {
-			t.Errorf("short(%q) = %q, want %q", in, got, want)
+
+	var buf strings.Builder
+	if err := NewCompactStdoutSink(&buf).Publish(context.Background(), readings); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	out := buf.String()
+	wantLabels := []string{"P=", "P1=", "P2=", "P3=", "Eimp=", "Eexp=", "U1=", "U2=", "U3=", "I1=", "I2=", "I3=", "f="}
+	pos := 0
+	for _, label := range wantLabels {
+		idx := strings.Index(out[pos:], label)
+		if idx < 0 {
+			t.Fatalf("missing %q after offset %d in %q", label, pos, out)
 		}
+		pos += idx + len(label)
+	}
+	if strings.Contains(out, "other=") {
+		t.Errorf("unexpected unknown reading in %q", out)
 	}
 }
 

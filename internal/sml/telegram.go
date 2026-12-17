@@ -74,7 +74,7 @@ func transportBody(wire []byte) (body, remaining []byte, err error) {
 		data = data[i+8:]
 		switch {
 		case marker[4] == 0x1a:
-			return finishTransportBody(wire, body, suffix, data)
+			return finishTransportBody(wire, body, suffix)
 		case bytes.Equal(marker[4:], escape):
 			body = append(body, escape...)
 		case bytes.Equal(marker, start):
@@ -87,10 +87,13 @@ func transportBody(wire []byte) (body, remaining []byte, err error) {
 	}
 }
 
-func finishTransportBody(wire, body, suffix, data []byte) ([]byte, []byte, error) {
+func finishTransportBody(wire, body, suffix []byte) ([]byte, []byte, error) {
+	if len(suffix) < 8 || len(wire) < len(suffix) {
+		return nil, nil, io.ErrUnexpectedEOF
+	}
 	// A short footer can borrow the next start's bytes for its pad
 	// count or checksum. Leave that whole start for the next scan.
-	marker := suffix[:8]
+	marker, rest := suffix[:8], suffix[8:]
 	pad := int(marker[5])
 	validPad := pad <= 3 && pad <= len(body)
 	crcEnd := len(wire) - len(suffix) + 6
@@ -110,9 +113,9 @@ func finishTransportBody(wire, body, suffix, data []byte) ([]byte, []byte, error
 		}
 	}
 	if !validPad {
-		return nil, data, errors.New("invalid SML frame padding")
+		return nil, rest, errors.New("invalid SML frame padding")
 	}
-	return body[:len(body)-pad], data, nil
+	return body[:len(body)-pad], rest, nil
 }
 
 // A field refers to its wire data. List lengths count children, while other
@@ -143,6 +146,9 @@ type octetRange struct {
 }
 
 func (d *decoder) readHeader() (kind byte, length, headerSize int, err error) {
+	if len(d.data) == 0 {
+		return 0, 0, 0, io.ErrUnexpectedEOF
+	}
 	kind = d.data[0] & gosml.TYPEFIELD
 	for {
 		if headerSize == len(d.data) {

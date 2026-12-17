@@ -117,16 +117,6 @@ func (s *CompactStdoutSink) Publish(_ context.Context, readings []sml.Reading) e
 
 func (s *CompactStdoutSink) Close() {}
 
-// short produces compact column headers for the one-line output.
-func short(k string) string {
-	for _, f := range compactFields {
-		if f.name == k {
-			return f.label
-		}
-	}
-	return k
-}
-
 // --- tee sink (fan-out) -------------------------------------------------
 
 // TeeSink publishes to all wrapped sinks, returning the first error but
