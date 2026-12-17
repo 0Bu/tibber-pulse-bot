@@ -114,13 +114,13 @@ func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return nil, bridgeAccessError(url, resp.StatusCode)
-		}
-		if resp.StatusCode == http.StatusNotFound {
-			return nil, fmt.Errorf("pulse %s: %w", url, ErrNotFound)
-		}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return nil, bridgeAccessError(url, resp.StatusCode)
+	case http.StatusNotFound:
+		return nil, fmt.Errorf("pulse %s: %w", url, ErrNotFound)
+	default:
 		return nil, fmt.Errorf("pulse %s: HTTP %d", url, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBridgeResponse+1))
@@ -145,15 +145,30 @@ func (c *Client) FetchTelegrams(ctx context.Context) ([][]sml.Reading, error) {
 	return capture.Telegrams, err
 }
 
+func (c *Client) orderedEndpoints(cached *string, primary, fallback string) [2]string {
+	candidates := [2]string{primary, fallback}
+	c.mu.Lock()
+	if *cached == fallback {
+		candidates[0], candidates[1] = fallback, primary
+	}
+	c.mu.Unlock()
+	return candidates
+}
+
+func (c *Client) cacheEndpoint(cached *string, ep string) {
+	c.mu.Lock()
+	*cached = ep
+	c.mu.Unlock()
+}
+
+func isFallbackRouteError(err error) bool {
+	return errors.Is(err, ErrNotFound) || errors.Is(err, errInvalidResponseBody)
+}
+
 // FetchTelegramCapture selects an endpoint by its decoded readings. Unknown firmware
 // routes may answer HTTP 200 with a UI page or an error document.
 func (c *Client) FetchTelegramCapture(ctx context.Context) (TelegramCapture, error) {
-	candidates := [2]string{"/node_data.json", "/data.json"}
-	c.mu.Lock()
-	if c.dataEndpoint == candidates[1] {
-		candidates[0], candidates[1] = candidates[1], candidates[0]
-	}
-	c.mu.Unlock()
+	candidates := c.orderedEndpoints(&c.dataEndpoint, "/node_data.json", "/data.json")
 
 	var routeErrors []error
 	for _, ep := range candidates {
@@ -164,7 +179,7 @@ func (c *Client) FetchTelegramCapture(ctx context.Context) (TelegramCapture, err
 				return TelegramCapture{}, ctx.Err()
 			}
 			routeErrors = append(routeErrors, err)
-			if !errors.Is(err, ErrNotFound) && !errors.Is(err, errInvalidResponseBody) {
+			if !isFallbackRouteError(err) {
 				return TelegramCapture{}, errors.Join(routeErrors...)
 			}
 			continue
@@ -179,9 +194,7 @@ func (c *Client) FetchTelegramCapture(ctx context.Context) (TelegramCapture, err
 			continue
 		}
 
-		c.mu.Lock()
-		c.dataEndpoint = ep
-		c.mu.Unlock()
+		c.cacheEndpoint(&c.dataEndpoint, ep)
 		return TelegramCapture{Endpoint: ep, Payload: body, Telegrams: frames}, nil
 	}
 	return TelegramCapture{}, errors.Join(routeErrors...)

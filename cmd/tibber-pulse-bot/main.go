@@ -76,61 +76,41 @@ func main() {
 		mqttPort:          *mqttPort,
 		mqttTopic:         *mqttTopic,
 		mqttClientID:      *mqttClientID,
+		verbose:           *verbose,
+		quiet:             *quiet,
 	}
 	if err := validateConfig(cfg); err != nil {
 		log.Fatal(err)
 	}
 
-	client := pulse.NewClient(*pulseHost, *pulsePassword, *pulseNode)
+	client := pulse.NewClient(cfg.pulseHost, cfg.pulsePassword, cfg.pulseNode)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	var sink output.Sink
-	var mqttSink *output.MQTTSink
-	if *mqttHost == "" {
-		sink = output.NewStdoutSink(os.Stdout)
-		log.Printf("mode=%s, host=%s, output=stdout", *mode, client.Host())
-	} else {
-		discoveryPrefix := ""
-		if *haDiscovery {
-			discoveryPrefix = *haDiscoveryPrefix
-		}
-		readingsExp, diagExp := calculateExpiration(*expireAfter, *mode, *interval, *metricsInterval)
-		s, err := output.NewMQTTSink(*mqttHost, *mqttPort, *mqttClientID, *mqttTopic, discoveryPrefix, readingsExp, diagExp)
-		if err != nil {
-			log.Fatalf("mqtt connect: %v", err)
-		}
-		mqttSink = s
-		mqttSink.SetBridgeHost(client.Host())
-		if *quiet {
-			sink = mqttSink
-		} else {
-			sink = output.NewTeeSink(mqttSink, output.NewCompactStdoutSink(os.Stdout))
-		}
-		log.Printf("mode=%s, host=%s, output=mqtt://%s:%d/%s%s",
-			*mode, client.Host(), *mqttHost, *mqttPort, *mqttTopic,
-			map[bool]string{true: " (quiet)", false: " + compact stdout"}[*quiet])
+	sink, mqttSink, err := openOutputSink(cfg, client.Host())
+	if err != nil {
+		log.Fatalf("mqtt connect: %v", err)
 	}
 	defer sink.Close()
 
 	var wg sync.WaitGroup
-	if *metricsInterval > 0 {
+	if cfg.metricsInterval > 0 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runMetrics(ctx, client, mqttSink, *metricsInterval)
+			runMetrics(ctx, client, mqttSink, cfg.metricsInterval)
 		}()
 	}
 
 	var runErr error
-	if *mode == "poll" {
-		runErr = runPoll(ctx, client, sink, *interval, nil)
+	if cfg.mode == "poll" {
+		runErr = runPoll(ctx, client, sink, cfg.interval, nil)
 	} else {
 		var firstPoll [][]sml.Reading
-		firstPoll, runErr = runPush(ctx, client, sink, *idleTimeout, *reconnectDelay, *verbose)
+		firstPoll, runErr = runPush(ctx, client, sink, cfg.idleTimeout, cfg.reconnectDelay, cfg.verbose)
 		if errors.Is(runErr, errFallbackToPoll) && ctx.Err() == nil {
-			pollInterval, readingsExp, diagExp := fallbackSettings(*expireAfter, *interval, *metricsInterval)
+			pollInterval, readingsExp, diagExp := fallbackSettings(cfg.expireAfter, cfg.interval, cfg.metricsInterval)
 			log.Printf("switching to poll mode (interval=%s)", pollInterval)
 			if mqttSink != nil {
 				mqttSink.SetExpireAfter(readingsExp, diagExp)
@@ -145,6 +125,33 @@ func main() {
 		sink.Close()
 		os.Exit(1)
 	}
+}
+
+func openOutputSink(cfg botConfig, bridgeHost string) (output.Sink, *output.MQTTSink, error) {
+	if cfg.mqttHost == "" {
+		log.Printf("mode=%s, host=%s, output=stdout", cfg.mode, bridgeHost)
+		return output.NewStdoutSink(os.Stdout), nil, nil
+	}
+	discoveryPrefix := ""
+	if cfg.haDiscovery {
+		discoveryPrefix = cfg.haDiscoveryPrefix
+	}
+	readingsExp, diagExp := calculateExpiration(cfg.expireAfter, cfg.mode, cfg.interval, cfg.metricsInterval)
+	mqttSink, err := output.NewMQTTSink(cfg.mqttHost, cfg.mqttPort, cfg.mqttClientID, cfg.mqttTopic, discoveryPrefix, readingsExp, diagExp)
+	if err != nil {
+		return nil, nil, err
+	}
+	mqttSink.SetBridgeHost(bridgeHost)
+
+	var sink output.Sink = mqttSink
+	outputNote := " (quiet)"
+	if !cfg.quiet {
+		sink = output.NewTeeSink(mqttSink, output.NewCompactStdoutSink(os.Stdout))
+		outputNote = " + compact stdout"
+	}
+	log.Printf("mode=%s, host=%s, output=mqtt://%s:%d/%s%s",
+		cfg.mode, bridgeHost, cfg.mqttHost, cfg.mqttPort, cfg.mqttTopic, outputNote)
+	return sink, mqttSink, nil
 }
 
 func runPoll(ctx context.Context, c *pulse.Client, sink output.Sink, interval time.Duration, first [][]sml.Reading) error {
@@ -288,7 +295,7 @@ func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, recon
 	}
 
 	for ctx.Err() == nil {
-		if !probeAt.IsZero() && !time.Now().Before(probeAt) {
+		if probeDue(probeAt) {
 			frames, err := c.FetchTelegrams(ctx)
 			if err == nil {
 				log.Printf("ws: no usable SML telegram; HTTP polling returned %d telegram(s)", len(frames))
@@ -359,21 +366,12 @@ func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, recon
 			log.Printf("ws fatal: %v", err)
 			return nil, err
 		}
-		if !probeAt.IsZero() && !time.Now().Before(probeAt) {
+		if probeDue(probeAt) {
 			continue
 		}
 
-		delay := currentBackoff
-		if errors.Is(err, pulse.ErrPeerClosed) || errors.Is(err, pulse.ErrIdleTimeout) {
-			delay = reconnectDelay
-			currentBackoff = reconnectDelay
-			if verbose {
-				log.Printf("%v, reconnecting in %s", err, delay)
-			}
-		} else {
-			log.Printf("ws error: %v — reconnecting in %s", err, delay)
-			currentBackoff = min(currentBackoff, 2500*time.Millisecond) * 2
-		}
+		var delay time.Duration
+		delay, currentBackoff = nextReconnectWait(err, currentBackoff, reconnectDelay, verbose)
 		if !probeAt.IsZero() {
 			delay = min(delay, time.Until(probeAt))
 		}
@@ -384,6 +382,21 @@ func runPush(ctx context.Context, c *pulse.Client, sink output.Sink, idle, recon
 		}
 	}
 	return nil, nil
+}
+
+func probeDue(probeAt time.Time) bool {
+	return !probeAt.IsZero() && !time.Now().Before(probeAt)
+}
+
+func nextReconnectWait(err error, currentBackoff, reconnectDelay time.Duration, verbose bool) (delay, nextBackoff time.Duration) {
+	if errors.Is(err, pulse.ErrPeerClosed) || errors.Is(err, pulse.ErrIdleTimeout) {
+		if verbose {
+			log.Printf("%v, reconnecting in %s", err, reconnectDelay)
+		}
+		return reconnectDelay, reconnectDelay
+	}
+	log.Printf("ws error: %v — reconnecting in %s", err, currentBackoff)
+	return currentBackoff, min(currentBackoff, 2500*time.Millisecond) * 2
 }
 
 type botConfig struct {
@@ -402,6 +415,8 @@ type botConfig struct {
 	mqttPort          int
 	mqttTopic         string
 	mqttClientID      string
+	verbose           bool
+	quiet             bool
 }
 
 func validateConfig(cfg botConfig) error {
@@ -472,29 +487,19 @@ func fallbackSettings(expireAfter int, interval, metricsInterval time.Duration) 
 }
 
 func calculateExpiration(expireAfter int, mode string, pollInterval, metricsInterval time.Duration) (int, int) {
+	if expireAfter < 0 {
+		return 0, 0
+	}
 	readingsExp := expireAfter
 	if readingsExp == 0 {
+		readingsExp = 30
 		if mode == "poll" {
-			readingsExp = int(3 * pollInterval.Seconds())
-			if readingsExp < 30 {
-				readingsExp = 30
-			}
-		} else {
-			readingsExp = 30
+			readingsExp = max(30, int(3*pollInterval.Seconds()))
 		}
-	} else if readingsExp < 0 {
-		readingsExp = 0
 	}
-
 	diagExp := 0
 	if metricsInterval > 0 {
-		diagExp = int(3 * metricsInterval.Seconds())
-		if readingsExp > 0 && readingsExp > diagExp {
-			diagExp = readingsExp
-		}
-	}
-	if expireAfter < 0 {
-		diagExp = 0
+		diagExp = max(readingsExp, int(3*metricsInterval.Seconds()))
 	}
 	return readingsExp, diagExp
 }

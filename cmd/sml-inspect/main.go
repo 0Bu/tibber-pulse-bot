@@ -33,8 +33,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	switch {
 	case *hexArg != "":
-		cleaned := strings.Join(strings.Fields(*hexArg), "")
-		payload, err = hex.DecodeString(cleaned)
+		payload, err = decodeHexInput(*hexArg)
 		if err != nil {
 			fmt.Fprintf(stderr, "error decoding hex string: %v\n", err)
 			return 1
@@ -48,8 +47,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		payload = decodeInput(data)
 	case fs.NArg() > 0:
 		// First non-flag positional argument treated as hex string.
-		cleaned := strings.Join(strings.Fields(fs.Arg(0)), "")
-		payload, err = hex.DecodeString(cleaned)
+		payload, err = decodeHexInput(fs.Arg(0))
 		if err != nil {
 			fmt.Fprintf(stderr, "error decoding hex argument: %v\n", err)
 			return 1
@@ -88,36 +86,47 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	table := bufio.NewWriter(stdout)
-	fmt.Fprintf(table, "Decoded %d readings from %d bytes payload:\n", len(readings), len(payload))
-	fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", "NAME", "OBIS", "VALUE", "RAW")
-	fmt.Fprintln(table, strings.Repeat("-", 75))
-	for _, r := range readings {
-		valStr, raw := "", r.Raw
-		if r.EmptyOctets {
-			raw = `""`
-		} else if r.Bool != nil {
-			valStr = fmt.Sprint(*r.Bool)
-		} else if r.Raw == "" {
-			if r.Unit != "" {
-				valStr = fmt.Sprintf("%.3f %s", r.Value, r.Unit)
-			} else {
-				valStr = fmt.Sprintf("%.3f", r.Value)
-			}
-		}
-		fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", r.Name, r.OBIS, valStr, raw)
-	}
-	if err := table.Flush(); err != nil {
+	if err := writeTable(stdout, readings, len(payload)); err != nil {
 		fmt.Fprintf(stderr, "error writing table: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
+func decodeHexInput(s string) ([]byte, error) {
+	return hex.DecodeString(strings.Join(strings.Fields(s), ""))
+}
+
+func writeTable(w io.Writer, readings []sml.Reading, payloadLen int) error {
+	table := bufio.NewWriter(w)
+	fmt.Fprintf(table, "Decoded %d readings from %d bytes payload:\n", len(readings), payloadLen)
+	fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", "NAME", "OBIS", "VALUE", "RAW")
+	fmt.Fprintln(table, strings.Repeat("-", 75))
+	for _, r := range readings {
+		valStr, raw := formatReadingColumns(r)
+		fmt.Fprintf(table, "%-24s %-20s %-15s %s\n", r.Name, r.OBIS, valStr, raw)
+	}
+	return table.Flush()
+}
+
+func formatReadingColumns(r sml.Reading) (value, raw string) {
+	switch {
+	case r.EmptyOctets:
+		return "", `""`
+	case r.Bool != nil:
+		return fmt.Sprint(*r.Bool), r.Raw
+	case r.Raw != "":
+		return "", r.Raw
+	case r.Unit != "":
+		return fmt.Sprintf("%.3f %s", r.Value, r.Unit), ""
+	default:
+		return fmt.Sprintf("%.3f", r.Value), ""
+	}
+}
+
 // A file or pipe can contain either a raw capture or whitespace-separated hex.
 func decodeInput(data []byte) []byte {
-	cleaned := strings.Join(strings.Fields(string(data)), "")
-	if decoded, err := hex.DecodeString(cleaned); err == nil && len(decoded) >= 16 {
+	if decoded, err := decodeHexInput(string(data)); err == nil && len(decoded) >= 16 {
 		return decoded
 	}
 	return data

@@ -2,6 +2,7 @@ package sml
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -92,7 +93,7 @@ func entryToReading(e gosml.ListEntry) Reading {
 // derivedReadings produces synthetic readings from raw octet-string values
 // that carry structured content. Decodes the FNN 10-byte server-ID
 // (OBIS 1-0:96.1.0*255) into manufacturer (3-letter ASCII) and serial number.
-// Gemäß DIN 43863-5 beginnt eine FNN-Server-ID mit 0x0A (Länge 10) und 0x01 (Sparte Strom).
+// Per DIN 43863-5, an FNN server ID starts with 0x0A (length 10) and 0x01 (electricity).
 func derivedReadings(r Reading, e gosml.ListEntry) []Reading {
 	if r.Name != "server_id" || len(e.Value.DataBytes) != 10 {
 		return nil
@@ -108,7 +109,7 @@ func derivedReadings(r Reading, e gosml.ListEntry) []Reading {
 			return nil
 		}
 	}
-	serial := uint32(b[6])<<24 | uint32(b[7])<<16 | uint32(b[8])<<8 | uint32(b[9])
+	serial := binary.BigEndian.Uint32(b[6:10])
 	return []Reading{
 		{Name: "manufacturer", OBIS: r.OBIS, Raw: manufacturer},
 		{Name: "meter_serial", OBIS: r.OBIS, Raw: fmt.Sprintf("%s-%d", manufacturer, serial)},
@@ -169,11 +170,7 @@ func obisName(o gosml.OctetString) string {
 	if len(o) < 6 {
 		return ""
 	}
-	key := [6]byte{o[0], o[1], o[2], o[3], o[4], o[5]}
-	if name, ok := obisNames[key]; ok {
-		return name
-	}
-	return ""
+	return obisNames[[6]byte(o[:6])]
 }
 
 var obisNames = map[[6]byte]string{

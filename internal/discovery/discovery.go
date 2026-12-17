@@ -32,10 +32,7 @@ type SensorSpec struct {
 
 // component returns "sensor" when unset.
 func (s SensorSpec) component() string {
-	if s.Component == "" {
-		return "sensor"
-	}
-	return s.Component
+	return cmp.Or(s.Component, "sensor")
 }
 
 // Sensors maps the bot's reading.Name to the HA discovery metadata.
@@ -85,10 +82,11 @@ type Device struct {
 }
 
 func (d Device) Identifier() string {
-	if d.RegistryID != "" {
-		return d.RegistryID
-	}
-	return d.MeterSerial
+	return cmp.Or(d.RegistryID, d.MeterSerial)
+}
+
+func (d Device) uniqueID(name string) string {
+	return fmt.Sprintf("tibber_pulse_%s_%s", sanitize(cmp.Or(d.EntitySerial, d.Identifier())), name)
 }
 
 // Keep short identifiers readable. The sentinel is outside the encoded
@@ -134,7 +132,7 @@ type EntityOptions struct {
 // BuildConfig produces the discovery payload for one reading or diagnostic.
 // All entities read one field from a shared JSON state topic.
 func BuildConfig(name string, spec SensorSpec, dev Device, stateTopic string, opts ...EntityOptions) Config {
-	uniqueID := fmt.Sprintf("tibber_pulse_%s_%s", sanitize(cmp.Or(dev.EntitySerial, dev.Identifier())), name)
+	uniqueID := dev.uniqueID(name)
 	displaySerial := dev.MeterSerial
 	if dev.RegistryID != "" && len(displaySerial) > 200 {
 		displaySerial = RawToken(displaySerial)
@@ -152,8 +150,7 @@ func BuildConfig(name string, spec SensorSpec, dev Device, stateTopic string, op
 		device["configuration_url"] = "http://" + dev.BridgeHost + "/"
 	}
 	cfg := Config{
-		"name": spec.FriendlyName,
-
+		"name":              spec.FriendlyName,
 		"unique_id":         uniqueID,
 		"default_entity_id": spec.component() + "." + uniqueID,
 		"state_topic":       stateTopic,
@@ -198,9 +195,8 @@ func valueTemplate(name string, spec SensorSpec, serial string) string {
 
 // ConfigTopic is where the discovery payload must be published.
 func ConfigTopic(discoveryPrefix, name string, spec SensorSpec, dev Device) string {
-	uniqueID := fmt.Sprintf("tibber_pulse_%s_%s", sanitize(cmp.Or(dev.EntitySerial, dev.Identifier())), name)
 	return fmt.Sprintf("%s/%s/%s/config",
-		strings.TrimRight(discoveryPrefix, "/"), spec.component(), uniqueID)
+		strings.TrimRight(discoveryPrefix, "/"), spec.component(), dev.uniqueID(name))
 }
 
 // MarshalConfig is a convenience wrapper.

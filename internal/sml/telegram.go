@@ -74,30 +74,7 @@ func transportBody(wire []byte) (body, remaining []byte, err error) {
 		data = data[i+8:]
 		switch {
 		case marker[4] == 0x1a:
-			// A short footer can borrow the next start's bytes for its pad
-			// count or checksum. Leave that whole start for the next scan.
-			pad := int(marker[5])
-			validPad := pad <= 3 && pad <= len(body)
-			crcEnd := len(wire) - len(suffix) + 6
-			validChecksum := func() bool {
-				return gosml.Crc16Calculate(wire[:crcEnd], crcEnd) == binary.BigEndian.Uint16(marker[6:])
-			}
-			// Some DZG meters pad an already aligned file with a full block.
-			if pad == 4 && len(body)%4 == 0 && bytes.HasSuffix(body, []byte{0, 0, 0, 0}) {
-				validPad = validChecksum()
-			}
-			for offset := 5; offset < len(marker); offset++ {
-				if bytes.HasPrefix(suffix[offset:], start) {
-					if validPad && validChecksum() {
-						return body[:len(body)-pad], suffix[offset:], errOverlappingFooter
-					}
-					return nil, suffix[offset:], io.ErrUnexpectedEOF
-				}
-			}
-			if !validPad {
-				return nil, data, errors.New("invalid SML frame padding")
-			}
-			return body[:len(body)-pad], data, nil
+			return finishTransportBody(wire, body, suffix, data)
 		case bytes.Equal(marker[4:], escape):
 			body = append(body, escape...)
 		case bytes.Equal(marker, start):
@@ -108,6 +85,34 @@ func transportBody(wire []byte) (body, remaining []byte, err error) {
 			return nil, suffix[1:], errors.New("unrecognized SML transport escape")
 		}
 	}
+}
+
+func finishTransportBody(wire, body, suffix, data []byte) ([]byte, []byte, error) {
+	// A short footer can borrow the next start's bytes for its pad
+	// count or checksum. Leave that whole start for the next scan.
+	marker := suffix[:8]
+	pad := int(marker[5])
+	validPad := pad <= 3 && pad <= len(body)
+	crcEnd := len(wire) - len(suffix) + 6
+	validChecksum := func() bool {
+		return gosml.Crc16Calculate(wire[:crcEnd], crcEnd) == binary.BigEndian.Uint16(marker[6:])
+	}
+	// Some DZG meters pad an already aligned file with a full block.
+	if pad == 4 && len(body)%4 == 0 && bytes.HasSuffix(body, []byte{0, 0, 0, 0}) {
+		validPad = validChecksum()
+	}
+	for offset := 5; offset < len(marker); offset++ {
+		if bytes.HasPrefix(suffix[offset:], start) {
+			if validPad && validChecksum() {
+				return body[:len(body)-pad], suffix[offset:], errOverlappingFooter
+			}
+			return nil, suffix[offset:], io.ErrUnexpectedEOF
+		}
+	}
+	if !validPad {
+		return nil, data, errors.New("invalid SML frame padding")
+	}
+	return body[:len(body)-pad], data, nil
 }
 
 // A field refers to its wire data. List lengths count children, while other
@@ -137,6 +142,29 @@ type octetRange struct {
 	remaining int
 }
 
+func (d *decoder) readHeader() (kind byte, length, headerSize int, err error) {
+	kind = d.data[0] & gosml.TYPEFIELD
+	for {
+		if headerSize == len(d.data) {
+			return 0, 0, 0, io.ErrUnexpectedEOF
+		}
+		b := d.data[headerSize]
+		if headerSize > 0 && b&gosml.TYPEFIELD != 0 {
+			return 0, 0, 0, errors.New("invalid continuation in SML length")
+		}
+		// Even a list needs at least one wire byte per child.
+		if length > len(d.data)/16 {
+			return 0, 0, 0, errors.New("SML length exceeds remaining input")
+		}
+		length = length*16 + int(b&15)
+		headerSize++
+		if b&0x80 == 0 {
+			d.data = d.data[headerSize:]
+			return kind, length, headerSize, nil
+		}
+	}
+}
+
 func (d *decoder) field(depth int) (field, error) {
 	if d.fieldsLeft == 0 {
 		return field{}, errors.New("SML message field limit exceeded")
@@ -153,46 +181,12 @@ func (d *decoder) field(depth int) (field, error) {
 		return field{kind: endOfMessage}, nil
 	}
 
-	kind := d.data[0] & gosml.TYPEFIELD
-	length := 0
-	headerSize := 0
-	for {
-		if headerSize == len(d.data) {
-			return field{}, io.ErrUnexpectedEOF
-		}
-		b := d.data[headerSize]
-		if headerSize > 0 && b&gosml.TYPEFIELD != 0 {
-			return field{}, errors.New("invalid continuation in SML length")
-		}
-		// Even a list needs at least one wire byte per child.
-		if length > len(d.data)/16 {
-			return field{}, errors.New("SML length exceeds remaining input")
-		}
-		length = length*16 + int(b&15)
-		headerSize++
-		if b&0x80 == 0 {
-			break
-		}
+	kind, length, headerSize, err := d.readHeader()
+	if err != nil {
+		return field{}, err
 	}
-	d.data = d.data[headerSize:]
 	v := field{kind: kind}
-	if kind == gosml.TYPELIST {
-		if length > len(d.data) {
-			return field{}, io.ErrUnexpectedEOF
-		}
-		for i := range length {
-			// A checksum or end marker misread as octets can consume bytes
-			// from the next file. Neither trailer field can contain payload.
-			if depth == 0 && length == 6 && i == 4 {
-				d.inTrailer = true
-			}
-			child, err := d.field(depth + 1)
-			if err != nil {
-				return field{}, err
-			}
-			v.children = append(v.children, child)
-		}
-	} else {
+	if kind != gosml.TYPELIST {
 		size := length - headerSize
 		if size < 0 || size > len(d.data) {
 			return field{}, errors.New("invalid SML field size")
@@ -201,6 +195,22 @@ func (d *decoder) field(depth int) (field, error) {
 		if !d.inTrailer && kind == gosml.TYPEOCTETSTRING && bytes.Contains(v.data, start) {
 			d.literalOctets = append(d.literalOctets, octetRange{size, len(d.data)})
 		}
+		return v, nil
+	}
+	if length > len(d.data) {
+		return field{}, io.ErrUnexpectedEOF
+	}
+	for i := range length {
+		// A checksum or end marker misread as octets can consume bytes
+		// from the next file. Neither trailer field can contain payload.
+		if depth == 0 && length == 6 && i == 4 {
+			d.inTrailer = true
+		}
+		child, err := d.field(depth + 1)
+		if err != nil {
+			return field{}, err
+		}
+		v.children = append(v.children, child)
 	}
 	return v, nil
 }
@@ -220,6 +230,12 @@ func (f field) integer() (int64, error) {
 	return n, nil
 }
 
+type recoveryFallback struct {
+	readings  []Reading
+	recovered bool
+	err       error
+}
+
 // fileReadings also reports whether it found the readings at a later frame start.
 func fileReadings(body []byte) ([]Reading, bool, error) {
 	var recovered bool
@@ -229,9 +245,7 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 	// can consume bytes beyond it before failing. Limit such repeated decoding
 	// to one extra pass over the size of the file.
 	replayBudget := len(body)
-	var fallback []Reading
-	var fallbackRecovered bool
-	var fallbackErr error
+	var fallback recoveryFallback
 	for len(d.data) > 0 {
 		wire := d.data
 		entries, err := d.messageReadings(wire)
@@ -239,7 +253,7 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 			// A CRC-checked OpenResponse confirms the recovered start even
 			// without readings. Padding alone cannot confirm a new file.
 			if recovered && wire[0] != 0 {
-				fallback, fallbackRecovered, fallbackErr = nil, false, nil
+				fallback = recoveryFallback{}
 			}
 			readings = append(readings, entries...)
 			continue
@@ -264,19 +278,19 @@ func fileReadings(body []byte) ([]Reading, bool, error) {
 		if next == 0 {
 			// At a message boundary this is an actual start. The preceding
 			// frame was incomplete even if the following one also fails.
-			fallback, fallbackRecovered, fallbackErr = nil, false, io.ErrUnexpectedEOF
-		} else if len(readings) > 0 || fallbackErr == nil {
+			fallback = recoveryFallback{err: io.ErrUnexpectedEOF}
+		} else if len(readings) > 0 || fallback.err == nil {
 			// A later frame can contain good readings before a damaged
 			// closing message. Keep their origin for overlap resolution.
-			fallback, fallbackRecovered, fallbackErr = readings, recovered, err
+			fallback = recoveryFallback{readings: readings, recovered: recovered, err: err}
 		}
 		if next < 0 {
-			return fallback, fallbackRecovered, fallbackErr
+			return fallback.readings, fallback.recovered, fallback.err
 		}
 		restart := wire[next+len(start):]
 		replayBudget -= max(0, len(restart)-len(d.data))
 		if replayBudget < 0 {
-			return fallback, fallbackRecovered, fallbackErr
+			return fallback.readings, fallback.recovered, fallback.err
 		}
 		readings = nil
 		d.data = restart

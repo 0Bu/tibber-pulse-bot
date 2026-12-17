@@ -39,10 +39,7 @@ func (s *StdoutSink) Publish(_ context.Context, readings []sml.Reading) error {
 	var block strings.Builder
 	fmt.Fprintf(&block, "--- %s (%d readings) ---\n", ts, len(readings))
 	for _, r := range readings {
-		name := r.Name
-		if name == "" {
-			name = r.OBIS
-		}
+		name := cmp.Or(r.Name, r.OBIS)
 		fmt.Fprintf(&block, "  %-22s %s = %s\n", name, r.OBIS, readingText(r, " "))
 	}
 	_, err := io.WriteString(s.w, block.String())
@@ -66,25 +63,35 @@ func (s *StdoutSink) Close() {}
 
 // --- compact one-line stdout sink ---------------------------------------
 
+type compactField struct {
+	name  string
+	label string
+}
+
+var compactFields = []compactField{
+	{"power_total", "P"},
+	{"power_l1", "P1"},
+	{"power_l2", "P2"},
+	{"power_l3", "P3"},
+	{"energy_import_total", "Eimp"},
+	{"energy_export_total", "Eexp"},
+	{"voltage_l1", "U1"},
+	{"voltage_l2", "U2"},
+	{"voltage_l3", "U3"},
+	{"current_l1", "I1"},
+	{"current_l2", "I2"},
+	{"current_l3", "I3"},
+	{"frequency", "f"},
+}
+
 // CompactStdoutSink prints one line per publish, container-log friendly.
 // Format: "15:04:05 P=3.000W Eimp=2423174.800Wh Eexp=253615.500Wh"
 type CompactStdoutSink struct {
-	w    io.Writer
-	keys []string // ordered list of names to include; others are dropped
+	w io.Writer
 }
 
 func NewCompactStdoutSink(w io.Writer) *CompactStdoutSink {
-	return &CompactStdoutSink{
-		w: w,
-		keys: []string{
-			"power_total",
-			"power_l1", "power_l2", "power_l3",
-			"energy_import_total", "energy_export_total",
-			"voltage_l1", "voltage_l2", "voltage_l3",
-			"current_l1", "current_l2", "current_l3",
-			"frequency",
-		},
-	}
+	return &CompactStdoutSink{w: w}
 }
 
 func (s *CompactStdoutSink) Publish(_ context.Context, readings []sml.Reading) error {
@@ -96,15 +103,15 @@ func (s *CompactStdoutSink) Publish(_ context.Context, readings []sml.Reading) e
 	}
 	var b strings.Builder
 	b.WriteString(time.Now().Format("15:04:05"))
-	for _, k := range s.keys {
-		r, ok := idx[k]
+	for _, f := range compactFields {
+		r, ok := idx[f.name]
 		if !ok {
 			continue
 		}
-		fmt.Fprintf(&b, " %s=%s", short(k), readingText(r, ""))
+		fmt.Fprintf(&b, " %s=%s", f.label, readingText(r, ""))
 	}
 	b.WriteByte('\n')
-	_, err := s.w.Write([]byte(b.String()))
+	_, err := io.WriteString(s.w, b.String())
 	return err
 }
 
@@ -112,33 +119,10 @@ func (s *CompactStdoutSink) Close() {}
 
 // short produces compact column headers for the one-line output.
 func short(k string) string {
-	switch k {
-	case "power_total":
-		return "P"
-	case "power_l1":
-		return "P1"
-	case "power_l2":
-		return "P2"
-	case "power_l3":
-		return "P3"
-	case "energy_import_total":
-		return "Eimp"
-	case "energy_export_total":
-		return "Eexp"
-	case "voltage_l1":
-		return "U1"
-	case "voltage_l2":
-		return "U2"
-	case "voltage_l3":
-		return "U3"
-	case "current_l1":
-		return "I1"
-	case "current_l2":
-		return "I2"
-	case "current_l3":
-		return "I3"
-	case "frequency":
-		return "f"
+	for _, f := range compactFields {
+		if f.name == k {
+			return f.label
+		}
 	}
 	return k
 }
@@ -316,7 +300,7 @@ func (m *MQTTSink) Publish(ctx context.Context, readings []sml.Reading) error {
 		if err := m.reconcileDiscovery(ctx); err != nil {
 			return err
 		}
-		if !m.identityUncertain && !m.awaitingAlias && m.device.MeterSerial != "" {
+		if m.discoveryReady() {
 			state["meter_serial"] = m.device.Identifier()
 			if err := m.announceValues(ctx, state, discovery.Sensors, m.readingsDiscovered, "/readings", m.readingsExpireAfter); err != nil {
 				return err
@@ -398,16 +382,15 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 	current := meterIDs{server, device}
 	matches, changes := current.compare(m.meterIDs)
 	replacement := changes && !matches
-	if serial == "" && m.awaitingAlias && !matches && !changes {
-		// Reconsider this telegram on its own. It may now match a retained
-		// owner, but two single IDs in separate telegrams cannot prove a pair.
-		m.meterIDs = meterIDs{}
-		serial = cmp.Or(server, device)
-		m.device.MeterSerial = serial
-		m.device.Manufacturer = ""
-	}
 	if serial == "" {
 		switch {
+		case m.awaitingAlias && !matches && !changes:
+			// Reconsider this telegram on its own. It may now match a retained
+			// owner, but two single IDs in separate telegrams cannot prove a pair.
+			m.meterIDs = meterIDs{}
+			serial = cmp.Or(server, device)
+			m.device.MeterSerial = serial
+			m.device.Manufacturer = ""
 		case m.rawIdentity() && (replacement || current.complete() && changes):
 			// Raw keys include the ID type. A confirmed replacement may use its
 			// predecessor's device ID as its server ID (or vice versa).
@@ -456,6 +439,10 @@ func (m *MQTTSink) observeMeter(state map[string]any) {
 	}
 }
 
+func (m *MQTTSink) discoveryReady() bool {
+	return !m.identityUncertain && !m.awaitingAlias && m.device.MeterSerial != ""
+}
+
 func (m *MQTTSink) rawIdentity() bool {
 	return m.device.MeterSerial != "" && (m.device.MeterSerial == m.serverID || m.device.MeterSerial == m.deviceID)
 }
@@ -481,56 +468,65 @@ func (m *MQTTSink) reconcileDiscovery(ctx context.Context) error {
 }
 
 func (m *MQTTSink) reconcileMeter(ctx context.Context) error {
-	if m.retractedFor != m.device.Identifier() {
-		// Completing a raw pair or recognizing its FNN serial can change
-		// the guard. Keep the cleanup proof only if the full pair confirms
-		// every typed ID that identified the previous successor.
-		server, device, wasRaw := discovery.ParseRawIdentifier(m.retractedFor, m.prefix)
-		sameSuccessor := wasRaw && m.meterIDs.complete() &&
-			(server == "" || server == discovery.RawToken(m.serverID)) &&
-			(device == "" || device == discovery.RawToken(m.deviceID))
-		if !sameSuccessor {
-			m.replayMu.Lock()
-			m.retractedAnchors = nil
-			m.replayMu.Unlock()
-		}
-		m.retractedFor = m.device.Identifier()
-	}
-	if m.discoverySerial != m.device.Identifier() {
-		for name, entity := range m.entityTopics {
-			if name == "power_total" && entity.historic {
-				continue
-			}
-			if entity.historic && !m.ownsTrackedLegacy(m.history[entity.topic]) {
-				continue
-			}
-			if err := m.retractConfig(ctx, entity.topic, m.history[entity.topic]); err != nil {
-				return err
-			}
-			delete(m.entityTopics, name)
-			delete(m.pending, entity.topic)
-			delete(m.history, entity.topic)
-		}
-		if anchor, ok := m.entityTopics["power_total"]; ok && anchor.historic {
-			// Retract late-replayed dependent sensors before removing the shared
-			// power_total anchor from m.history.
-			if err := m.retractPending(ctx, false); err != nil {
-				return err
-			}
-			if m.ownsTrackedLegacy(m.history[anchor.topic]) {
-				if err := m.retractConfig(ctx, anchor.topic, m.history[anchor.topic]); err != nil {
-					return err
-				}
-				delete(m.pending, anchor.topic)
-				delete(m.history, anchor.topic)
-			}
-		}
-		clear(m.entityTopics)
-		clear(m.readingsDiscovered)
-		clear(m.diagnosticsDiscovered)
-		m.discoverySerial = m.device.Identifier()
+	m.updateRetractionScope()
+	if err := m.retirePreviousMeter(ctx); err != nil {
+		return err
 	}
 	return m.clearStaleConfigs(ctx)
+}
+
+func (m *MQTTSink) updateRetractionScope() {
+	if m.retractedFor == m.device.Identifier() {
+		return
+	}
+	// Completing a raw pair or recognizing its FNN serial can change
+	// the guard. Keep the cleanup proof only if the full pair confirms
+	// every typed ID that identified the previous successor.
+	server, device, wasRaw := discovery.ParseRawIdentifier(m.retractedFor, m.prefix)
+	sameSuccessor := wasRaw && m.meterIDs.complete() &&
+		(server == "" || server == discovery.RawToken(m.serverID)) &&
+		(device == "" || device == discovery.RawToken(m.deviceID))
+	if !sameSuccessor {
+		m.replayMu.Lock()
+		m.retractedAnchors = nil
+		m.replayMu.Unlock()
+	}
+	m.retractedFor = m.device.Identifier()
+}
+
+func (m *MQTTSink) retirePreviousMeter(ctx context.Context) error {
+	if m.discoverySerial == m.device.Identifier() {
+		return nil
+	}
+	for name, entity := range m.entityTopics {
+		if name == "power_total" && entity.historic {
+			continue
+		}
+		if entity.historic && !m.ownsTrackedLegacy(m.history[entity.topic]) {
+			continue
+		}
+		if err := m.retractConfig(ctx, entity.topic, m.history[entity.topic]); err != nil {
+			return err
+		}
+		delete(m.entityTopics, name)
+	}
+	if anchor, ok := m.entityTopics["power_total"]; ok && anchor.historic {
+		// Retract late-replayed dependent sensors before removing the shared
+		// power_total anchor from m.history.
+		if err := m.retractPending(ctx, false); err != nil {
+			return err
+		}
+		if m.ownsTrackedLegacy(m.history[anchor.topic]) {
+			if err := m.retractConfig(ctx, anchor.topic, m.history[anchor.topic]); err != nil {
+				return err
+			}
+		}
+	}
+	clear(m.entityTopics)
+	clear(m.readingsDiscovered)
+	clear(m.diagnosticsDiscovered)
+	m.discoverySerial = m.device.Identifier()
+	return nil
 }
 
 func isCleanManufacturer(s string) bool {
@@ -586,7 +582,7 @@ func (m *MQTTSink) PublishBridgeUpdate(ctx context.Context, u BridgeUpdate) erro
 		if err := m.reconcileDiscovery(ctx); err != nil {
 			return err
 		}
-		if !m.identityUncertain && !m.awaitingAlias && m.device.MeterSerial != "" {
+		if m.discoveryReady() {
 			if err := m.announceDiagnostics(ctx); err != nil {
 				return err
 			}
