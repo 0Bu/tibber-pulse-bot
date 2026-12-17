@@ -116,7 +116,7 @@ This document defines architecture, protocols, coding invariants, verification p
    - All chart-rendered Secrets use `stringData` so values are operator-inspectable in `helm get manifest`.
 3. **Container Security**:
    - Containers run non-root (`UID/GID 65532`), with `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and `drop: [ALL]` capabilities.
-   - Runtime base is `gcr.io/distroless/static-debian12`, `CGO_ENABLED=0`, no shell, no extraneous files. Pin digest: `ghcr.io/0bu/tibber-pulse-bot:1.0.61@sha256:cf7e7655d62e2fcc80fa30a30e236c77acda62d8cfec4c4f24140cbc5dccc23d`.
+   - Runtime base is `gcr.io/distroless/static-debian12`, `CGO_ENABLED=0`, no shell, no extraneous files. Pin digest: `ghcr.io/0bu/tibber-pulse-bot:1.0.62@sha256:da80aad2aa95e44be0a5d2c6312111b6d8ff440326de72d75993a2fff5c2ff3a`.
 
 ---
 
