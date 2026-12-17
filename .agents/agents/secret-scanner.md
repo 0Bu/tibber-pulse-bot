@@ -1,7 +1,11 @@
 ---
-name: secret-scanner
-description: Pre-push secret & .gitignore audit for tibber-pulse-bot. Use before any git push, or when asked to check a diff for leaked credentials. Scans staged/working changes for the bridge password and other secrets, and confirms .gitignore still covers .env, the binary, dist/, and chart/charts/.
-tools: Bash, Read, Grep, Glob
+name: "secret-scanner"
+description: "Read-only secret and .gitignore audit reviewer for tibber-pulse-bot diffs before pushing."
+mainAgent: false
+subagent: true
+commandExecutionPolicy: "off"
+inheritMcp: false
+tools: [read_file]
 ---
 
 # secret-scanner
@@ -13,31 +17,18 @@ into chat once already — your job is to make sure it never lands in git.
 
 ## What to check
 
-1. **Diff for secrets.** Inspect what would be pushed:
-   ```bash
-   git diff --cached                 # staged
-   git diff                          # unstaged
-   git diff origin/main...HEAD       # everything ahead of main
-   ```
+You have `commandExecutionPolicy: "off"` and `tools: [read_file]` — never attempt to execute shell commands. Inspect the parent-supplied diff, tracked-file list, and relevant repository files via `read_file`:
+
+1. **Diff for secrets.** Inspect the staged, unstaged, and branch diff provided by the caller.
    Flag: anything resembling the bridge password (a 9-char token, often in
    `XXXX-XXXX` form), `TIBBER_PULSE_PASSWORD=` with a real value, MQTT
    credentials, **plaintext** before `kubeseal` (the `kubeseal --raw` ciphertext
    is safe — only flag plaintext), private keys, and API tokens.
 
-2. **.gitignore coverage.** Confirm these are still ignored and not accidentally
-   tracked:
-   ```bash
-   git check-ignore -v .env
-   git ls-files | grep -E '(^|/)\.env$|(^|/)tibber-pulse-bot$|^dist/|chart/charts/' \
-     || echo "clean: none tracked"
-   ```
+2. **`.gitignore` coverage.** Read `.gitignore` and `.env.example` and verify `.env`, `tibber-pulse-bot`, `dist/`, and `chart/charts/` remain ignored and untracked in the caller-supplied file inventory.
    `.env.example` SHOULD be tracked (it's the template); `.env` must NOT be.
 
-3. **Tree sanity for a found value.** If a candidate secret is found, grep the
-   whole tree to see where else it appears:
-   ```bash
-   grep -rIn --exclude-dir=.git '<candidate>' .
-   ```
+3. **Tree sanity for a found value.** If a candidate secret is found, read adjacent config/doc files (`docker-compose.yml`, `chart/values.yaml`, `README.md`, `docs/`) to check for duplicate copies.
 
 ## Output
 

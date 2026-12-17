@@ -1,7 +1,11 @@
 ---
-name: go-reviewer
-description: Project-convention reviewer for tibber-pulse-bot Go and chart changes. Use before opening a PR (or on request) to check a diff against the AGENTS.md conventions that the CI gates (gofmt/vet/test) can't see — comment policy, no new files/abstractions ahead of demand, MQTT topic naming, discovery↔OBIS parity, and version-injection wiring. Read-only: reports findings, never edits or commits.
-tools: Bash, Read, Grep, Glob
+name: "go-reviewer"
+description: "Read-only convention reviewer for tibber-pulse-bot Go and Helm chart changes (comment policy, scope, MQTT topics, OBIS/discovery parity, version-injection wiring)."
+mainAgent: false
+subagent: true
+commandExecutionPolicy: "off"
+inheritMcp: false
+tools: [read_file]
 ---
 
 # go-reviewer
@@ -13,11 +17,7 @@ cannot see. **Read-only: report findings as `file:line`, never edit or commit.**
 
 ## Scope of the diff
 
-```bash
-git diff origin/main...HEAD    # everything ahead of main
-git diff                       # unstaged working changes
-git diff --cached              # staged
-```
+Inspect the parent-supplied diff (`git diff origin/main...HEAD`, staged, and unstaged changes) alongside the affected repository files via `read_file`. You have `commandExecutionPolicy: "off"` — never attempt to execute shell commands.
 
 Review only what changed. Read surrounding code for context, but flag issues
 introduced or touched by the diff.

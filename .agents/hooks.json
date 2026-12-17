@@ -1,0 +1,39 @@
+{
+  "pre-push-secret-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "^(?:run_command|Bash|(?:functions\\.)?exec_command|shell|shell_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "out=$(bash \"$(git rev-parse --show-toplevel)/scripts/pre-push-secret-gate.sh\"); rc=$?; if [ -n \"$out\" ]; then printf '%s\\n' \"$out\"; elif [ \"$rc\" -ne 0 ]; then printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"tibber-pulse-bot pre-push-secret-gate hook failed to run\"}'; fi; exit \"$rc\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "pre-merge-review-gate": {
+    "PreToolUse": [
+      {
+        "matcher": "^(?:run_command|Bash|(?:functions\\.)?exec_command|shell|shell_command|call_mcp_tool|.*merge.*pull.*request.*|.*pull.*request.*merge.*|.*enable.*auto.*merge.*|.*merge.*pr.*|.*pr.*merge.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "out=$(bash \"$(git rev-parse --show-toplevel)/scripts/pre-merge-review-gate.sh\"); rc=$?; if [ -n \"$out\" ]; then printf '%s\\n' \"$out\"; elif [ \"$rc\" -ne 0 ]; then printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"tibber-pulse-bot pre-merge-review-gate hook failed to run\"}'; fi; exit \"$rc\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  },
+  "stop-verify": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash \"$(git rev-parse --show-toplevel)/scripts/stop-verify.sh\"",
+        "timeout": 120
+      }
+    ]
+  }
+}

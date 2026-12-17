@@ -10,9 +10,13 @@ source "$SCRIPT_DIR/hook-command.sh"
 tmp=$(mktemp -d) || exit 2
 trap 'rm -rf "$tmp"' EXIT
 
+IS_TOOLCALL=0
 block() {
   echo "BLOCKED (pre-merge review gate): $1" >&2
   echo "Run the required reviews and record their current PR-head stamps; see AGENTS.md > Merge gates." >&2
+  if [ "$IS_TOOLCALL" -eq 1 ]; then
+    jq -cn --arg reason "BLOCKED (pre-merge review gate): $1" '{decision:"deny",reason:$reason}'
+  fi
   exit 2
 }
 
@@ -102,7 +106,11 @@ check_pr_via_api() {
   jq -r '.body // ""' "$tmp/pr.json" > "$tmp/body" || block "cannot read PR body"
   out=$("$SCRIPT_DIR/check-pr-gates.sh" --body-file "$tmp/body" --head-sha "$head" \
     --files-file "$tmp/gate-files" --meta-file "$tmp/pr.json" --commits-file "$tmp/commits.json" 2>&1) || block "$out"
-  echo "OK: PR #$pr head ${head:0:12} has all required review gates recorded."
+  if [ "$IS_TOOLCALL" -eq 1 ]; then
+    echo "OK: PR #$pr head ${head:0:12} has all required review gates recorded." >&2
+  else
+    echo "OK: PR #$pr head ${head:0:12} has all required review gates recorded."
+  fi
 }
 
 case "${1:-}" in
@@ -192,10 +200,18 @@ input=""
 [ -t 0 ] || input=$(cat)
 [ -n "$input" ] || exit 0
 jq -e 'type == "object"' >/dev/null 2>&1 <<< "$input" || block "malformed tool input"
-tool=$(jq -r '(.tool_name // .ToolName // .name // empty)' <<< "$input" | tr '[:upper:]' '[:lower:]')
+if jq -e '.toolCall | type == "object"' >/dev/null 2>&1 <<< "$input"; then
+  IS_TOOLCALL=1
+fi
+tool=$(jq -r '(.toolCall.name // .tool_name // .ToolName // .name // empty)' <<< "$input" | tr '[:upper:]' '[:lower:]')
+raw_args=$(jq '(.toolCall.args // .tool_input // .arguments // .Arguments // .)' <<< "$input")
+if [ "$tool" = "call_mcp_tool" ]; then
+  tool=$(jq -r '(.ToolName // .tool_name // .toolName // .name // empty)' <<< "$raw_args" | tr '[:upper:]' '[:lower:]')
+  raw_args=$(jq '(if (.Arguments | type) == "string" then (.Arguments | fromjson? // {}) elif (.arguments | type) == "string" then (.arguments | fromjson? // {}) else (.Arguments // .arguments // {}) end)' <<< "$raw_args")
+fi
 case "$tool" in
   *merge*pull*request*|*pull*request*merge*|*enable*auto*merge*|*enable*automerge*|*merge*pr*|*pr*merge*)
-    args=$(jq '(.tool_input // .arguments // .Arguments // .)' <<< "$input")
+    args="$raw_args"
     repository=$(jq -r '(.repository_full_name // .repo // .repository // empty)' <<< "$args")
     owner=$(jq -r '.owner // empty' <<< "$args")
     if [[ "$repository" != */* ]] && [ -n "$owner" ]; then repository="$owner/$repository"; fi
@@ -203,7 +219,11 @@ case "$tool" in
     pr=$(jq -r '(.pr_number // .pullNumber // .pull_number // .pull_request_number // .pr // empty)' <<< "$args")
     expected=$(jq -r '(.expected_head_sha // .sha // empty)' <<< "$args")
     check_pr_via_api "$repository" "$pr" "$expected"
+    if [ "$IS_TOOLCALL" -eq 1 ]; then printf '%s\n' '{"decision":"allow"}'; fi
     exit 0 ;;
 esac
-cmd=$(jq -r '(.tool_input.command // .tool_input.CommandLine // .tool_input.cmd // .arguments.command // .arguments.CommandLine // .arguments.cmd // .Arguments.command // .Arguments.CommandLine // .Arguments.cmd // .command // .CommandLine // empty)' <<< "$input")
+cmd=$(jq -r '(.toolCall.args.CommandLine // .toolCall.args.command // .toolCall.args.cmd // .tool_input.command // .tool_input.CommandLine // .tool_input.cmd // .arguments.command // .arguments.CommandLine // .arguments.cmd // .Arguments.command // .Arguments.CommandLine // .Arguments.cmd // .command // .CommandLine // empty)' <<< "$input")
 hook_each_command "$cmd" inspect_merge_command || block "cannot parse shell hook command"
+if [ "$IS_TOOLCALL" -eq 1 ]; then
+  printf '%s\n' '{"decision":"allow"}'
+fi

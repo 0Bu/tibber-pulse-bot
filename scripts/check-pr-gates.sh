@@ -94,7 +94,7 @@ fi
 
 # gate name ; changed-file regex (ERE) that makes it required ; what it proves
 GATES=$(cat <<'EOF'
-code-review;.;/code-review found no blocking issue in the diff
+code-review;.;$code-review found no blocking issue in the diff
 project-audit;.;project-audit (incl. scripts/check-drift.sh) found no doc drift
 pr-hygiene-review;.;commits, PR text and diff carry no personal data / secrets and are English
 ha-discovery-validate;^(internal/(discovery|output|sml)/|cmd/tibber-pulse-bot/);HA discovery parity, availability and expire_after contracts hold

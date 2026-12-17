@@ -10,9 +10,13 @@ cd "$REPO_ROOT" || exit 2
 tmp=$(mktemp -d) || exit 2
 trap 'rm -rf "$tmp"' EXIT
 
+IS_TOOLCALL=0
 fail() {
   echo "BLOCKED (secret gate): $1" >&2
   echo "See AGENTS.md > Security; remove sensitive material from outgoing commits before pushing." >&2
+  if [ "$IS_TOOLCALL" -eq 1 ]; then
+    jq -cn --arg reason "BLOCKED (secret gate): $1" '{decision:"deny",reason:$reason}'
+  fi
   exit 2
 }
 
@@ -142,7 +146,10 @@ if [ "${1:-}" != "--scan" ] && [ ! -t 0 ]; then
 fi
 
 if [ -n "$input" ] && jq -e 'type == "object"' >/dev/null 2>&1 <<< "$input"; then
-  cmd=$(jq -r '(.tool_input.command // .tool_input.CommandLine // .tool_input.cmd // .arguments.command // .arguments.CommandLine // .arguments.cmd // .Arguments.command // .Arguments.CommandLine // .Arguments.cmd // .command // .CommandLine // empty)' <<< "$input")
+  if jq -e '.toolCall | type == "object"' >/dev/null 2>&1 <<< "$input"; then
+    IS_TOOLCALL=1
+  fi
+  cmd=$(jq -r '(.toolCall.args.CommandLine // .toolCall.args.command // .toolCall.args.cmd // .tool_input.command // .tool_input.CommandLine // .tool_input.cmd // .arguments.command // .arguments.CommandLine // .arguments.cmd // .Arguments.command // .Arguments.CommandLine // .Arguments.cmd // .command // .CommandLine // empty)' <<< "$input")
   # Both adapters must handle quoting and compound commands identically;
   # hook-command.sh tokenizes the input without evaluating any shell code.
   source "$SCRIPT_DIR/hook-command.sh"
@@ -174,15 +181,22 @@ if [ -n "$input" ] && jq -e 'type == "object"' >/dev/null 2>&1 <<< "$input"; the
         while IFS= read -r ref; do refs+=("$ref"); done < "$tmp/push-refs"
       fi
       if [ "${#refs[@]}" -eq 0 ]; then
-        (cd "$root" && "$SCRIPT_DIR/pre-push-secret-gate.sh" --scan) || exit 2
+        if ! (cd "$root" && "$SCRIPT_DIR/pre-push-secret-gate.sh" --scan) >/dev/null; then
+          fail "outgoing changes failed secret/hygiene scan"
+        fi
       else
         for ref in "${refs[@]}"; do
-          (cd "$root" && "$SCRIPT_DIR/pre-push-secret-gate.sh" --scan-ref "$ref") || exit 2
+          if ! (cd "$root" && "$SCRIPT_DIR/pre-push-secret-gate.sh" --scan-ref "$ref") >/dev/null; then
+            fail "outgoing ref $ref failed secret/hygiene scan"
+          fi
         done
       fi
     fi
   }
   hook_each_command "$cmd" scan_push_command || fail "cannot parse shell hook command"
+  if [ "$IS_TOOLCALL" -eq 1 ]; then
+    printf '%s\n' '{"decision":"allow"}'
+  fi
   exit 0
 fi
 
