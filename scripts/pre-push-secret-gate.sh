@@ -148,7 +148,11 @@ fi
 if [ -n "$input" ] && jq -e 'type == "object"' >/dev/null 2>&1 <<< "$input"; then
   if jq -e '.toolCall | type == "object"' >/dev/null 2>&1 <<< "$input"; then
     IS_TOOLCALL=1
+    jq -e '(.toolCall.args // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || fail "malformed toolCall args"
   fi
+  jq -e '(.tool_input // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || fail "malformed tool_input"
+  jq -e '(.arguments // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || fail "malformed arguments"
+  jq -e '(.Arguments // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || fail "malformed Arguments"
   cmd=$(jq -r '(.toolCall.args.CommandLine // .toolCall.args.command // .toolCall.args.cmd // .tool_input.command // .tool_input.CommandLine // .tool_input.cmd // .arguments.command // .arguments.CommandLine // .arguments.cmd // .Arguments.command // .Arguments.CommandLine // .Arguments.cmd // .command // .CommandLine // empty)' <<< "$input")
   # Both adapters must handle quoting and compound commands identically;
   # hook-command.sh tokenizes the input without evaluating any shell code.

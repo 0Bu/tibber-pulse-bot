@@ -278,6 +278,19 @@ expect 2 "Antigravity call_mcp_tool merge_pull_request is blocked without valid 
 expect 0 "Antigravity call_mcp_tool blocked merge emits single deny JSON" jq -se 'length == 1 and .[0].decision == "deny" and (.[0].reason | length > 0)' "$t/toolcall-out"
 expect 0 "Antigravity call_mcp_tool non-merge tool passes" mcp_merge_toolcall "$sec_repo" 'get_pull_request' '{"owner":"0Bu","repo":"tibber-pulse-bot","pullNumber":1}'
 expect 0 "Antigravity call_mcp_tool non-merge emits single allow JSON" jq -se 'length == 1 and .[0].decision == "allow"' "$t/toolcall-out"
+raw_hook_test() {
+  local script="$1" payload="$2"
+  printf '%s' "$payload" > "$t/command"
+  (cd "$sec_repo" && "$REPO_ROOT/scripts/$script" < "$t/command" > "$t/toolcall-out")
+}
+expect 2 "Antigravity default_api:call_mcp_tool merge_pull_request is blocked" raw_hook_test pre-merge-review-gate.sh '{"toolCall":{"name":"default_api:call_mcp_tool","args":{"ServerName":"github","ToolName":"merge_pull_request","Arguments":{"owner":"0Bu","repo":"tibber-pulse-bot","pullNumber":"invalid"}}}}'
+expect 0 "Antigravity default_api:call_mcp_tool blocked merge emits single deny JSON" jq -se 'length == 1 and .[0].decision == "deny"' "$t/toolcall-out"
+expect 2 "Antigravity call_mcp_tool non-object JSON-string Arguments fails closed" raw_hook_test pre-merge-review-gate.sh '{"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"github","ToolName":"merge_pull_request","Arguments":"[1,2,3]"}}}'
+expect 0 "Antigravity call_mcp_tool non-object Arguments emits single deny JSON" jq -se 'length == 1 and .[0].decision == "deny"' "$t/toolcall-out"
+expect 2 "Antigravity non-object toolCall.args fails closed in pre-merge-review-gate" raw_hook_test pre-merge-review-gate.sh '{"toolCall":{"name":"run_command","args":"gh pr merge 1"}}'
+expect 0 "Antigravity non-object toolCall.args merge emits single deny JSON" jq -se 'length == 1 and .[0].decision == "deny"' "$t/toolcall-out"
+expect 2 "Antigravity non-object toolCall.args fails closed in pre-push-secret-gate" raw_hook_test pre-push-secret-gate.sh '{"toolCall":{"name":"run_command","args":"git push origin main"}}'
+expect 0 "Antigravity non-object toolCall.args push emits single deny JSON" jq -se 'length == 1 and .[0].decision == "deny"' "$t/toolcall-out"
 
 root_repo="$t/root"
 fixture_init "$root_repo" root

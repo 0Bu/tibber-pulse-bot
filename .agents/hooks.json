@@ -16,7 +16,7 @@
   "pre-merge-review-gate": {
     "PreToolUse": [
       {
-        "matcher": "^(?:run_command|Bash|(?:functions\\.)?exec_command|shell|shell_command|call_mcp_tool|.*merge.*pull.*request.*|.*pull.*request.*merge.*|.*enable.*auto.*merge.*|.*merge.*pr.*|.*pr.*merge.*)$",
+        "matcher": "^(?:run_command|Bash|(?:functions\\.)?exec_command|shell|shell_command|(?:default_api:|functions\\.)?call_mcp_tool|.*merge.*pull.*request.*|.*pull.*request.*merge.*|.*enable.*auto.*merge.*|.*merge.*pr.*|.*pr.*merge.*)$",
         "hooks": [
           {
             "type": "command",

@@ -202,12 +202,26 @@ input=""
 jq -e 'type == "object"' >/dev/null 2>&1 <<< "$input" || block "malformed tool input"
 if jq -e '.toolCall | type == "object"' >/dev/null 2>&1 <<< "$input"; then
   IS_TOOLCALL=1
+  jq -e '(.toolCall.args // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || block "malformed toolCall args"
 fi
+jq -e '(.tool_input // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || block "malformed tool_input"
+jq -e '(.arguments // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || block "malformed arguments"
+jq -e '(.Arguments // {}) | type == "object"' >/dev/null 2>&1 <<< "$input" || block "malformed Arguments"
 tool=$(jq -r '(.toolCall.name // .tool_name // .ToolName // .name // empty)' <<< "$input" | tr '[:upper:]' '[:lower:]')
+tool="${tool#default_api:}"
+tool="${tool#functions::}"
+tool="${tool#functions.}"
 raw_args=$(jq '(.toolCall.args // .tool_input // .arguments // .Arguments // .)' <<< "$input")
 if [ "$tool" = "call_mcp_tool" ]; then
   tool=$(jq -r '(.ToolName // .tool_name // .toolName // .name // empty)' <<< "$raw_args" | tr '[:upper:]' '[:lower:]')
-  raw_args=$(jq '(if (.Arguments | type) == "string" then (.Arguments | fromjson? // {}) elif (.arguments | type) == "string" then (.arguments | fromjson? // {}) else (.Arguments // .arguments // {}) end)' <<< "$raw_args")
+  raw_args=$(jq -e '
+    if has("Arguments") and .Arguments != null then .Arguments
+    elif has("arguments") and .arguments != null then .arguments
+    else {}
+    end |
+    if type == "string" then (fromjson? // error("invalid JSON")) else . end |
+    if type == "object" then . else error("non-object arguments") end
+  ' <<< "$raw_args" 2>/dev/null) || block "malformed MCP tool arguments"
 fi
 case "$tool" in
   *merge*pull*request*|*pull*request*merge*|*enable*auto*merge*|*enable*automerge*|*merge*pr*|*pr*merge*)
