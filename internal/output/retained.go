@@ -115,36 +115,19 @@ func (m *MQTTSink) retainedOwner(topic string, payload []byte) (retainedEntity, 
 		(!strings.HasPrefix(parts[1], "tibber_pulse_") && !strings.HasPrefix(parts[1], discovery.BridgePrefix)) {
 		return retainedEntity{}, false
 	}
-	if json.Unmarshal(payload, &cfg) != nil || cfg.UniqueID != parts[1] || len(cfg.Device.Identifiers) == 0 || len(cfg.Device.Identifiers) > 2 || cfg.Device.Identifiers[0] == "" {
+	if json.Unmarshal(payload, &cfg) != nil || cfg.UniqueID != parts[1] {
 		return retainedEntity{}, false
 	}
-	serial := cfg.Device.Identifiers[0]
-	entity := retainedEntity{serial: serial, bridgeURL: cfg.Device.URL}
-	if strings.HasPrefix(serial, "raw_") {
-		server, device, ok := discovery.ParseRawIdentifier(serial, m.prefix)
-		number := cfg.Device.Serial
-		token := discovery.RawToken(number)
-		if !ok || len(cfg.Device.Identifiers) != 1 || number == "" || (token != server && token != device && number != server && number != device) {
-			return retainedEntity{}, false
-		}
-		entity.registryID = serial
-		serial = cfg.Device.Serial
-		entity.serial = serial
-		entity.meterIDs = meterIDs{server, device}
-	} else if len(cfg.Device.Identifiers) == 2 {
-		pair, ok := strings.CutPrefix(cfg.Device.Identifiers[1], meterIDPrefix)
-		server, device, split := strings.Cut(pair, ":")
-		if !ok || !split || (server == "" && device == "") || strings.Contains(device, ":") || (serial != server && serial != device) {
-			return retainedEntity{}, false
-		}
-		entity.meterIDs = meterIDs{server, device}
+	entity, ok := parseRetainedDevice(cfg.Device.Identifiers, cfg.Device.Serial, cfg.Device.URL, m.prefix)
+	if !ok {
+		return retainedEntity{}, false
 	}
-	if strings.HasPrefix(serial, discovery.BridgePrefix) {
-		name, ok := strings.CutPrefix(cfg.UniqueID, serial+"_")
+	if strings.HasPrefix(entity.serial, discovery.BridgePrefix) {
+		name, ok := strings.CutPrefix(cfg.UniqueID, entity.serial+"_")
 		if !ok || name == "" || cfg.StateTopic != m.prefix+"/bridge/"+name {
 			return retainedEntity{}, false
 		}
-		return retainedEntity{serial: serial, legacy: true}, true
+		return retainedEntity{serial: entity.serial, legacy: true}, true
 	}
 	diagnostic := cfg.StateTopic == m.prefix+"/diagnostics"
 	specs := discovery.Sensors
@@ -153,17 +136,49 @@ func (m *MQTTSink) retainedOwner(topic string, payload []byte) (retainedEntity, 
 	} else if cfg.StateTopic != m.prefix+"/readings" {
 		return retainedEntity{}, false
 	}
-	dev := discovery.Device{MeterSerial: serial, RegistryID: entity.registryID}
+	return m.matchRetainedSensor(topic, entity, diagnostic, specs)
+}
+
+func parseRetainedDevice(identifiers []string, serialNumber, bridgeURL, topicPrefix string) (retainedEntity, bool) {
+	if len(identifiers) == 0 || len(identifiers) > 2 || identifiers[0] == "" {
+		return retainedEntity{}, false
+	}
+	serial := identifiers[0]
+	entity := retainedEntity{serial: serial, bridgeURL: bridgeURL}
+	if strings.HasPrefix(serial, "raw_") {
+		server, device, ok := discovery.ParseRawIdentifier(serial, topicPrefix)
+		token := discovery.RawToken(serialNumber)
+		if !ok || len(identifiers) != 1 || serialNumber == "" || (token != server && token != device && serialNumber != server && serialNumber != device) {
+			return retainedEntity{}, false
+		}
+		entity.registryID = serial
+		entity.serial = serialNumber
+		entity.meterIDs = meterIDs{server, device}
+		return entity, true
+	}
+	if len(identifiers) == 2 {
+		pair, ok := strings.CutPrefix(identifiers[1], meterIDPrefix)
+		server, device, split := strings.Cut(pair, ":")
+		if !ok || !split || (server == "" && device == "") || strings.Contains(device, ":") || (serial != server && serial != device) {
+			return retainedEntity{}, false
+		}
+		entity.meterIDs = meterIDs{server, device}
+	}
+	return entity, true
+}
+
+func (m *MQTTSink) matchRetainedSensor(topic string, entity retainedEntity, diagnostic bool, specs map[string]discovery.SensorSpec) (retainedEntity, bool) {
+	dev := discovery.Device{MeterSerial: entity.serial, RegistryID: entity.registryID}
 	for name, spec := range specs {
 		if discovery.ConfigTopic(m.discoveryPrefix, name, spec, dev) == topic {
 			entity.name, entity.diagnostic = name, diagnostic
-			entity.globalRaw = entity.registryID == "" && (entity.meterIDs != (meterIDs{}) || strings.Trim(serial, "0123456789abcdefABCDEF") == "")
+			entity.globalRaw = entity.registryID == "" && (entity.meterIDs != (meterIDs{}) || isHexString(entity.serial))
 			return entity, true
 		}
 		if entity.registryID != "" {
 			// A migrated entity retains its old unique ID and now uses the
 			// source-qualified device identifier and state guard.
-			legacy := discovery.Device{MeterSerial: serial}
+			legacy := discovery.Device{MeterSerial: entity.serial}
 			if discovery.ConfigTopic(m.discoveryPrefix, name, spec, legacy) == topic {
 				entity.name, entity.diagnostic, entity.globalRaw = name, diagnostic, true
 				return entity, true
@@ -171,6 +186,10 @@ func (m *MQTTSink) retainedOwner(topic string, payload []byte) (retainedEntity, 
 		}
 	}
 	return retainedEntity{}, false
+}
+
+func isHexString(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789abcdefABCDEF") == ""
 }
 
 func (m *MQTTSink) collectRetained() {
@@ -326,10 +345,14 @@ func (m *MQTTSink) retiredDependent(entity retainedEntity) bool {
 	return ok && entity.samePair(anchor)
 }
 
+func (e retainedEntity) isGlobalAnchor() bool {
+	return e.globalRaw && e.name == "power_total"
+}
+
 var errRetainedChanged = errors.New("retained inventory changed during cleanup")
 
 func (m *MQTTSink) retractConfig(ctx context.Context, topic string, entity retainedEntity) error {
-	anchor := entity.globalRaw && entity.name == "power_total"
+	anchor := entity.isGlobalAnchor()
 	m.replayMu.Lock()
 	_, changed := m.retained[topic]
 	if entity.globalRaw && !changed {
@@ -349,12 +372,17 @@ func (m *MQTTSink) retractConfig(ctx context.Context, topic string, entity retai
 	}
 	m.replayMu.Unlock()
 	err := m.publish(ctx, topic, true, "")
-	if err != nil && anchor {
-		m.replayMu.Lock()
-		delete(m.retractedAnchors, topic)
-		m.replayMu.Unlock()
+	if err != nil {
+		if anchor {
+			m.replayMu.Lock()
+			delete(m.retractedAnchors, topic)
+			m.replayMu.Unlock()
+		}
+		return err
 	}
-	return err
+	delete(m.pending, topic)
+	delete(m.history, topic)
+	return nil
 }
 
 func (m *MQTTSink) ownsTrackedLegacy(e retainedEntity) bool {
@@ -401,16 +429,21 @@ const (
 	pendingRetract
 )
 
+func (m *MQTTSink) legacyBridgeIDs() (hostID, euiID string) {
+	return (discovery.LegacyBridgeDevice{Host: m.device.BridgeHost}).Identifier(),
+		(discovery.LegacyBridgeDevice{EUI: m.legacyEUI}).Identifier()
+}
+
 func (m *MQTTSink) classifyPending(entity retainedEntity, hostID, euiID string) pendingAction {
 	switch {
 	case entity.legacy:
-		if entity.serial != hostID && (m.legacyEUI == "" || entity.serial != euiID) {
-			if m.legacyEUI != "" {
-				return pendingDrop
-			}
-			return pendingKeep
+		if entity.serial == hostID || (m.legacyEUI != "" && entity.serial == euiID) {
+			return pendingRetract
 		}
-		return pendingRetract
+		if m.legacyEUI != "" {
+			return pendingDrop
+		}
+		return pendingKeep
 	case m.device.MeterSerial == "":
 		return pendingKeep
 	case entity.globalRaw && !m.ownsLegacy(entity):
@@ -429,7 +462,7 @@ func (m *MQTTSink) classifyPending(entity retainedEntity, hostID, euiID string) 
 	case !m.sameBridge(entity):
 		return pendingDrop
 	}
-	if !entity.legacy && m.rawIdentity() && !m.meterIDs.complete() {
+	if m.rawIdentity() && !m.meterIDs.complete() {
 		_, conflict := entity.compare(entity.observed(m.meterIDs))
 		if !conflict {
 			return pendingKeep
@@ -439,11 +472,9 @@ func (m *MQTTSink) classifyPending(entity retainedEntity, hostID, euiID string) 
 }
 
 func (m *MQTTSink) retractPending(ctx context.Context, retractAnchors bool) error {
-	hostID := (discovery.LegacyBridgeDevice{Host: m.device.BridgeHost}).Identifier()
-	euiID := (discovery.LegacyBridgeDevice{EUI: m.legacyEUI}).Identifier()
+	hostID, euiID := m.legacyBridgeIDs()
 	for topic, entity := range m.pending {
-		isAnchor := entity.globalRaw && entity.name == "power_total"
-		if isAnchor != retractAnchors {
+		if entity.isGlobalAnchor() != retractAnchors {
 			continue
 		}
 		switch m.classifyPending(entity, hostID, euiID) {
@@ -453,8 +484,6 @@ func (m *MQTTSink) retractPending(ctx context.Context, retractAnchors bool) erro
 			if err := m.retractConfig(ctx, topic, entity); err != nil {
 				return err
 			}
-			delete(m.pending, topic)
-			delete(m.history, topic)
 		}
 	}
 	return nil
@@ -469,8 +498,7 @@ func (m *MQTTSink) clearStaleConfigs(ctx context.Context) error {
 	if err := m.retractPending(ctx, true); err != nil {
 		return err
 	}
-	hostID := (discovery.LegacyBridgeDevice{Host: m.device.BridgeHost}).Identifier()
-	euiID := (discovery.LegacyBridgeDevice{EUI: m.legacyEUI}).Identifier()
+	hostID, euiID := m.legacyBridgeIDs()
 	for topic, entity := range m.pending {
 		if m.classifyPending(entity, hostID, euiID) != pendingRefresh {
 			continue

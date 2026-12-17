@@ -81,22 +81,23 @@ func (c *Client) FetchNode(ctx context.Context) (Node, error) {
 		if err := json.Unmarshal(body, &n); err != nil {
 			return Node{}, fmt.Errorf("nodes decode: %w", err)
 		}
-		if n.NodeID == nil || *n.NodeID == c.nodeID {
-			return n.decode()
+		if n.NodeID != nil && *n.NodeID != c.nodeID {
+			return Node{}, fmt.Errorf("node %d not found in /nodes.json", c.nodeID)
 		}
-	} else {
-		var entries []json.RawMessage
-		if err := json.Unmarshal(body, &entries); err != nil {
-			return Node{}, fmt.Errorf("nodes decode: %w", err)
+		return n.decode()
+	}
+
+	var entries []json.RawMessage
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return Node{}, fmt.Errorf("nodes decode: %w", err)
+	}
+	for _, entry := range entries {
+		// Fields of unrelated nodes may be absent or have a different type.
+		var n wireNode
+		if err := json.Unmarshal(entry, &n); err != nil || n.NodeID == nil || *n.NodeID != c.nodeID {
+			continue
 		}
-		for _, entry := range entries {
-			// Fields of unrelated nodes may be absent or have a different type.
-			var n wireNode
-			if err := json.Unmarshal(entry, &n); err != nil || n.NodeID == nil || *n.NodeID != c.nodeID {
-				continue
-			}
-			return n.decode()
-		}
+		return n.decode()
 	}
 	return Node{}, fmt.Errorf("node %d not found in /nodes.json", c.nodeID)
 }

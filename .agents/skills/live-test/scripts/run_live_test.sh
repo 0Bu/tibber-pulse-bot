@@ -6,6 +6,7 @@ BRIDGE_IP="${1:-${TIBBER_PULSE_HOST:-192.168.107.118}}"
 PASSWORD="${2:-${TIBBER_PULSE_PASSWORD:-}}"
 NODE_ID="${3:-1}"
 MQTT_HOST="${4:-${MQTT_HOST:-192.168.1.27}}"
+MOSQUITTO_IMAGE="${LIVE_TEST_MOSQUITTO_IMAGE:-eclipse-mosquitto:2}"
 
 # If password not provided in env/arg, try reading from .env
 if [[ -z "$PASSWORD" && -f .env ]]; then
@@ -24,7 +25,14 @@ CURL_PW=${PASSWORD//\\/\\\\}
 CURL_PW=${CURL_PW//\"/\\\"}
 bridge_curl() { printf 'user = "admin:%s"\n' "$CURL_PW" | curl --max-time 10 -K - "$@"; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/tibber.XXXXXXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+MQTT_SUB_CONTAINER=""
+cleanup() {
+  if [[ -n "$MQTT_SUB_CONTAINER" ]]; then
+    docker rm -f "$MQTT_SUB_CONTAINER" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 [[ "$NODE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid node ID" >&2; exit 1; }
 
 echo "==================================================================="
@@ -146,23 +154,34 @@ LT_CLIENT="lt${work##*.}"
 MQTT_SKIPPED=""
 if [[ "${LIVE_TEST_SKIP_MQTT:-}" == 1 ]]; then
   MQTT_SKIPPED="LIVE_TEST_SKIP_MQTT=1"
-elif ! command -v mosquitto_pub >/dev/null 2>&1 || ! command -v mosquitto_sub >/dev/null 2>&1; then
-  echo "  ✗ mosquitto_pub/mosquitto_sub not installed (set LIVE_TEST_SKIP_MQTT=1 to skip)" >&2
+elif ! command -v docker >/dev/null 2>&1; then
+  echo "  ✗ docker not installed (required for ${MOSQUITTO_IMAGE}; set LIVE_TEST_SKIP_MQTT=1 to skip)" >&2
   exit 1
-# A plain publish proves the broker accepts connections on any broker, unlike
-# reading $SYS topics, which may be disabled or ACL-blocked.
-elif ! timeout 5 mosquitto_pub -h "$MQTT_HOST" -i "${LT_CLIENT}Probe" -t "${LT_PREFIX}/probe" -n >/dev/null 2>&1; then
-  echo "  ✗ broker ${MQTT_HOST} not reachable (set LIVE_TEST_SKIP_MQTT=1 to skip)" >&2
+elif ! docker info >/dev/null 2>&1; then
+  echo "  ✗ docker daemon not reachable (start Docker/Colima; set LIVE_TEST_SKIP_MQTT=1 to skip)" >&2
   exit 1
+else
+  if ! docker image inspect "$MOSQUITTO_IMAGE" >/dev/null 2>&1; then
+    docker pull -q "$MOSQUITTO_IMAGE" >/dev/null
+  fi
+  # A plain publish proves the broker accepts connections on any broker, unlike
+  # reading $SYS topics, which may be disabled or ACL-blocked.
+  if ! timeout 10 docker run --rm --entrypoint mosquitto_pub "$MOSQUITTO_IMAGE" \
+    -h "$MQTT_HOST" -i "${LT_CLIENT}Probe" -t "${LT_PREFIX}/probe" -n >/dev/null 2>&1; then
+    echo "  ✗ broker ${MQTT_HOST} not reachable via ${MOSQUITTO_IMAGE} (set LIVE_TEST_SKIP_MQTT=1 to skip)" >&2
+    exit 1
+  fi
 fi
 if [[ -n "$MQTT_SKIPPED" ]]; then
   echo "  - skipped ($MQTT_SKIPPED)"
 else
   MQTT_LOG="$work/mqtt.log"
-  mosquitto_sub -h "$MQTT_HOST" -i "${LT_CLIENT}Sub" -v -W 25 \
+  MQTT_SUB_CONTAINER="${LT_CLIENT}Sub"
+  docker run --rm --name "$MQTT_SUB_CONTAINER" --entrypoint mosquitto_sub "$MOSQUITTO_IMAGE" \
+    -h "$MQTT_HOST" -i "${LT_CLIENT}Sub" -v -W 25 \
     -t "${LT_PREFIX}/#" -t "${LT_DISCOVERY}/+/+/config" >"$MQTT_LOG" 2>/dev/null &
   SUB_PID=$!
-  sleep 1
+  sleep 2
   MQTT_FAIL=0
   run_for 15 "$work/bot" \
     --pulse-host "$BRIDGE_IP" --pulse-node "$NODE_ID" \
@@ -172,6 +191,7 @@ else
     --metrics-interval 2s --ha-discovery --ha-discovery-prefix "$LT_DISCOVERY" --quiet > "$work/mqtt-bot.log" 2>&1 || { tail -n 5 "$work/mqtt-bot.log" >&2; MQTT_FAIL=1; }
   check_transport "MQTT run" "$work/mqtt-bot.log" || MQTT_FAIL=1
   wait "$SUB_PID" 2>/dev/null || true
+  MQTT_SUB_CONTAINER=""
 
   check() { grep -qE "$1" "$MQTT_LOG" && echo "  ✓ $2" || { echo "  ✗ $2" >&2; MQTT_FAIL=1; }; }
   payloads() {
@@ -198,11 +218,10 @@ else
   check "^${LT_DISCOVERY}/.*\"availability_topic\":\"${LT_PREFIX}/status\"" "discovery configs carry availability_topic"
 
   # Clear the retained test topics again.
-  if command -v mosquitto_pub >/dev/null 2>&1; then
-    for t in "${LT_PREFIX}/status" $(grep -oE "^${LT_DISCOVERY}/[^ ]+/config" "$MQTT_LOG" | sort -u); do
-      mosquitto_pub -h "$MQTT_HOST" -i "${LT_CLIENT}Clean" -r -n -t "$t" || true
-    done
-  fi
+  for t in "${LT_PREFIX}/status" $(grep -oE "^${LT_DISCOVERY}/[^ ]+/config" "$MQTT_LOG" | sort -u); do
+    docker run --rm --entrypoint mosquitto_pub "$MOSQUITTO_IMAGE" \
+      -h "$MQTT_HOST" -i "${LT_CLIENT}Clean" -r -n -t "$t" || true
+  done
   rm -f "$MQTT_LOG"
   [[ $MQTT_FAIL -eq 0 ]] || exit 1
 fi

@@ -94,12 +94,7 @@ func parseMetrics(body []byte, nodeID int) (Metrics, error) {
 // If neither route provides a clean response, its error accompanies any valid
 // measurements recovered from the preferred route.
 func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
-	candidates := [2]string{"/node_metrics.json", "/metrics.json"}
-	c.mu.Lock()
-	if c.metricsEndpoint == candidates[1] {
-		candidates[0], candidates[1] = candidates[1], candidates[0]
-	}
-	c.mu.Unlock()
+	candidates := c.orderedEndpoints(&c.metricsEndpoint, "/node_metrics.json", "/metrics.json")
 
 	var routeErrors []error
 	var partial Metrics
@@ -111,7 +106,7 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 				return Metrics{}, ctx.Err()
 			}
 			routeErrors = append(routeErrors, err)
-			if errors.Is(err, ErrNotFound) || errors.Is(err, errInvalidResponseBody) {
+			if isFallbackRouteError(err) {
 				continue
 			}
 			return partial, errors.Join(routeErrors...)
@@ -126,9 +121,7 @@ func (c *Client) FetchMetrics(ctx context.Context) (Metrics, error) {
 			continue
 		}
 
-		c.mu.Lock()
-		c.metricsEndpoint = ep
-		c.mu.Unlock()
+		c.cacheEndpoint(&c.metricsEndpoint, ep)
 
 		return m, nil
 	}
